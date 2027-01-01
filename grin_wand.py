@@ -135,6 +135,12 @@ GRIN_CHAIN = os.environ.get("GRIN_CHAIN", "main")
 ## Fallback URL when neither the environment nor a server.toml says otherwise.
 URL_FALLBACK = "http://127.0.0.1:3413"
 
+## Per network: folder name below ~/.grin and the default API address.
+NETWORK_CHAIN = {"mainnet": "main", "testnet": "test", "floonet": "floo"}
+NETWORK_URL = {"mainnet": URL_FALLBACK, "testnet": "http://127.0.0.1:13413",
+               "floonet": "http://127.0.0.1:13413"}
+NETWORK_DEFAULT = {c: n for n, c in NETWORK_CHAIN.items()}.get(GRIN_CHAIN, "mainnet")
+
 SECRET_FILES = {"owner": ".api_secret", "foreign": ".foreign_api_secret"}
 
 
@@ -174,7 +180,17 @@ def discover_defaults():
         if addr:
             url = addr if addr.startswith("http") else "http://" + addr
             return toml_path.parent, url.rstrip("/")
-    return pathlib.Path.home() / ".grin" / GRIN_CHAIN, URL_FALLBACK
+    return pathlib.Path.home() / ".grin" / GRIN_CHAIN, NETWORK_URL[NETWORK_DEFAULT]
+
+
+def network_defaults(network):
+    """Node directory and API URL of ANOTHER network than the default one.
+    Only its own per-user folder counts: a server.toml in the current
+    directory or GRIN_HOME belongs to the default network."""
+    node_dir = pathlib.Path.home() / ".grin" / NETWORK_CHAIN[network]
+    addr = read_api_addr(node_dir / "server.toml")
+    url = addr or NETWORK_URL[network]
+    return node_dir, (url if url.startswith("http") else "http://" + url).rstrip("/")
 
 
 DEFAULT_DIR, DEFAULT_URL = discover_defaults()
@@ -221,6 +237,8 @@ P2P_USER_AGENT = "MW/Grin p2p-probe"
 
 ## Mainnet genesis (height 0), fallback when no node is reachable for params.
 MAINNET_GENESIS = "40adad0aec27797b48840aa9e00472015c21baea118ce7a2ff1a82c0f8f5bf82"
+TESTNET_GENESIS = "edc758c1370d43e1d733f70f58cf187c3be8242830429b1676b89fd91ccf2dab"
+GENESIS = {"mainnet": MAINNET_GENESIS, "testnet": TESTNET_GENESIS}
 
 ## Free IP geolocation used by `peerreport --geo`. Batch endpoint, no key.
 ## Sending peer IPs there shares publicly-known node addresses with a third
@@ -295,8 +313,12 @@ MAP_STYLES = {
     "fiord":    "https://tiles.openfreemap.org/styles/fiord",
 }
 MAP_STYLE_DEFAULT = "liberty"
-MAPLIBRE_JS = "https://unpkg.com/maplibre-gl@5/dist/maplibre-gl.js"
-MAPLIBRE_CSS = "https://unpkg.com/maplibre-gl@5/dist/maplibre-gl.css"
+## Exact version with checksums: the browser refuses a changed file. When
+## updating, recompute both hashes (openssl dgst -sha384 -binary | base64).
+MAPLIBRE_JS = "https://unpkg.com/maplibre-gl@5.24.2/dist/maplibre-gl.js"
+MAPLIBRE_JS_HASH = "sha384-X6kbdejl82fAIaiA17OIV7LfhWyT6rQvwuUjE6h1+vcrMM+DMjVkzy6lgHDrNksF"
+MAPLIBRE_CSS = "https://unpkg.com/maplibre-gl@5.24.2/dist/maplibre-gl.css"
+MAPLIBRE_CSS_HASH = "sha384-uTttxo/aOKbdE5RlD/SPzSDoDmNvGlUYPjONi2MN/b7c9HPSvW07OIuyP7uL6jxK"
 
 
 class GrinError(RuntimeError):
@@ -306,6 +328,23 @@ class GrinError(RuntimeError):
 ###############################
 ## JSON-RPC client (GrinRPC)
 ###############################
+
+def _is_loopback(url):
+    host = urllib.parse.urlsplit(url).hostname or ""
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return host.lower() == "localhost"
+
+
+_WARNED = set()
+
+
+def _warn_once(text):
+    if text not in _WARNED:
+        _WARNED.add(text)
+        print(f"warning: {text}", file=sys.stderr)
+
 
 class GrinRPC:
     """Tiny JSON-RPC 2.0 client for one Grin node API namespace."""
@@ -319,7 +358,14 @@ class GrinRPC:
         self._id = 0
         self._auth = None
         secret = pathlib.Path(node_dir) / SECRET_FILES[api]
-        if secret.is_file():
+        foreign_host = not _is_loopback(url) and url.rstrip("/") != DEFAULT_URL.rstrip("/")
+        if secret.is_file() and foreign_host and str(node_dir) == str(DEFAULT_DIR):
+            ## The automatically found secret belongs to the local node.
+            _warn_once(f"the local node's secret is not sent to {url}; pass "
+                       "--node-dir with that node's secret files if it needs one")
+        elif secret.is_file():
+            if foreign_host and url.lower().startswith("http://"):
+                _warn_once(f"the secret is sent to {url} unencrypted")
             token = secret.read_text().strip()
             self._auth = "Basic " + base64.b64encode(f"grin:{token}".encode()).decode()
 
@@ -638,8 +684,11 @@ def peer_chain_params(args):
         except GrinError as exc:
             warnings.append(f"node params unavailable ({exc}); using fallbacks")
     if genesis is None:
-        genesis = MAINNET_GENESIS
-        warnings.append("using built-in mainnet genesis constant")
+        genesis = GENESIS.get(args.network)
+        if genesis is None:
+            raise ValueError(f"no built-in genesis hash for {args.network}: "
+                             "start the node or pass --genesis")
+        warnings.append(f"using built-in {args.network} genesis constant")
     if height is None:
         height = 0
     if difficulty is None:
@@ -737,15 +786,26 @@ def p2p_probe(addr, args):
 ##                contact and may be months stale
 
 
+def _plain(text):
+    """Text received from peers, reduced to printable characters."""
+    return "".join(c if c.isprintable() else "?" for c in str(text))[:200]
+
+
 def _md_escape(text):
-    return str(text).replace("|", "\\|")
+    return (_plain(text).replace("&", "&amp;").replace("<", "&lt;")
+            .replace("|", "\\|"))
+
+
+def _js(value):
+    """JSON that is safe to place inside an HTML <script> element."""
+    return json.dumps(value).replace("<", "\\u003c")
 
 
 def _short_ua(ua):
     """'MW/Grin 5.2.1 [node]' -> '5.2.1' style short version string."""
     if not ua:
         return ""
-    return str(ua).replace("MW/Grin", "").strip()
+    return _plain(ua).replace("MW/Grin", "").strip()
 
 
 def ipapi_lookup(ip_addrs, timeout=10.0):
@@ -775,8 +835,8 @@ MAP_HTML_TEMPLATE = """<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <title>Grin peers</title>
-<link rel="stylesheet" href="{maplibre_css}">
-<script src="{maplibre_js}"></script>
+<link rel="stylesheet" href="{maplibre_css}" integrity="{css_hash}" crossorigin="anonymous">
+<script src="{maplibre_js}" integrity="{js_hash}" crossorigin="anonymous"></script>
 <style>
  html, body {{ margin: 0; height: 100%; }}
  #map {{ height: 100vh; }}
@@ -847,10 +907,12 @@ def _write_map(rows, path, style_url):
                       "height": r.get("height") or "",
                       "country": r.get("country") or "",
                       "online": r["status"] in ("connected", "online")})
-    doc = MAP_HTML_TEMPLATE.format(peers_json=json.dumps(peers),
-                                   style_json=json.dumps(style_url),
+    doc = MAP_HTML_TEMPLATE.format(peers_json=_js(peers),
+                                   style_json=_js(style_url),
                                    maplibre_js=MAPLIBRE_JS,
-                                   maplibre_css=MAPLIBRE_CSS)
+                                   maplibre_css=MAPLIBRE_CSS,
+                                   js_hash=MAPLIBRE_JS_HASH,
+                                   css_hash=MAPLIBRE_CSS_HASH)
     pathlib.Path(path).write_text(doc, encoding="utf-8")
 
 
@@ -1656,12 +1718,12 @@ def cmd_peers(args):
     print(f"connected ({len(conn)}):")
     for p in conn:
         print(f"  {str(p.get('addr')):<22} {str(p.get('direction')):<9} "
-              f"height={p.get('height')} {p.get('user_agent')}")
+              f"height={p.get('height')} {_plain(p.get('user_agent'))}")
     peers = owner.call("get_peers", [None]) or []
     print(f"known ({len(peers)}):")
     for p in peers:
         print(f"  {str(p.get('addr')):<22} flags={p.get('flags')} "
-              f"last_connected={p.get('last_connected')} {p.get('user_agent')}")
+              f"last_connected={p.get('last_connected')} {_plain(p.get('user_agent'))}")
 
 
 def cmd_validate(args):
@@ -1733,7 +1795,7 @@ def cmd_peer(args):
               f"last_connected={known.get('last_connected')} "
               f"last_banned={known.get('last_banned')} "
               f"ban_reason={known.get('ban_reason')} "
-              f"{known.get('user_agent')}")
+              f"{_plain(known.get('user_agent'))}")
     else:
         print("known peer      : not in this node's peer database")
 
@@ -1916,9 +1978,9 @@ def cmd_summary(args):
 ## tips (bounded), detected events, and a chain ribbon: one glyph per block
 ## height over a sliding window. Every cycle extends the ribbon with the new
 ## main-chain blocks ('1'), so the live monitor's drawing grows with the
-## chain even when nothing dramatic happens; a detected reorg relabels the
-## replaced heights with a side-chain glyph ('2', '3', ...) and the new
-## chain's blocks overwrite those heights back to '1'. Two run modes share
+## chain even when nothing dramatic happens; a detected reorg draws the
+## replaced heights in a row of their own with a side-chain glyph ('2',
+## '3', ...), while the main row follows the new chain. Two run modes share
 ## one detection cycle: --watch loops live until Ctrl+C and repaints the
 ## terminal dashboard after every poll; without --watch the command runs one
 ## cycle and exits (cron-friendly). Graph rendering borrows termgraph's
@@ -1929,7 +1991,8 @@ def _load_reorg_state(path, reset):
     """Load tips/events/ribbon from the state file, tolerating corruption and
     older formats (which lack the ribbon -- defaults fill it in).
     Returns the mutable state dict."""
-    state = {"tips": [], "events": [], "ribbon": [], "next_branch": 2}
+    state = {"tips": [], "events": [], "ribbon": [], "sides": [],
+             "next_branch": 2}
     if path.is_file() and not reset:
         try:
             loaded = json.loads(path.read_text())
@@ -1942,6 +2005,8 @@ def _load_reorg_state(path, reset):
     state["events"] = list(state.get("events") or [])
     state["ribbon"] = [e for e in (state.get("ribbon") or [])
                        if isinstance(e, dict) and "height" in e]
+    state["sides"] = [e for e in (state.get("sides") or [])
+                      if isinstance(e, dict) and {"mark", "start", "end"} <= set(e)]
     state.setdefault("next_branch", 2)
     return state
 
@@ -2043,8 +2108,11 @@ def _reorg_cycle(args, foreign, state):
                 branch = int(state.get("next_branch", 2))
                 state["next_branch"] = branch + 1
                 side_mark = _BRANCH_MARKS[(branch - 2) % len(_BRANCH_MARKS)]
-                _ribbon_extend(state, fork + 1, h0, side_mark)
-                ## ...and the new chain's blocks overwrite them back to '1'.
+                state["sides"].append({"mark": side_mark, "start": fork + 1, "end": h0})
+                del state["sides"][:-100]
+                ## ...in a row of its own; the main row follows the new chain.
+                state["ribbon"][:] = [e for e in state["ribbon"]
+                                      if int(e["height"]) <= fork]
                 _ribbon_extend(state, fork + 1, height, "1")
             else:
                 ## Fork deeper than the search window: heights above the old
@@ -2072,19 +2140,19 @@ def _print_reorg_ribbon(state, window=REORG_RIBBON_WINDOW):
     entries = rb[-window:]
     marks = {int(e["height"]): str(e["mark"])[:1] for e in entries}
     lo, hi = min(marks), max(marks)
+    ## A side chain can reach above the new tip: widen the drawing for it.
+    sides = [e for e in state.get("sides") or []
+             if int(e["end"]) >= lo and int(e["start"]) <= hi]
+    hi = max([hi] + [int(e["end"]) for e in sides])
     cols = range(lo, hi + 1)
-    branches = []
-    for h in cols:
-        m = marks.get(h)
-        if m and m != "1" and m not in branches:
-            branches.append(m)
     print(f"\n  chain ribbon (heights {lo}..{hi}, oldest -> newest, "
           "1 glyph = 1 block):")
     print("  main   : " + "".join(marks.get(h, ".") for h in cols))
-    for b in branches:
-        print(f"  side {b}  : "
-              + "".join((m if m == b else " ") for m in
-                        (marks.get(h) for h in cols)))
+    for e in sides:
+        mark = str(e["mark"])[:1]
+        print(f"  side {mark} : " + "".join(
+            mark if int(e["start"]) <= h <= int(e["end"]) else " "
+            for h in cols).rstrip())
     print("  (1 = main chain, 2/3/... = orphaned side chains, . = not observed)")
 
 
@@ -2332,7 +2400,7 @@ def grouped_overview_text():
         f"                     environment; fallback {URL_FALLBACK})",
         "  --node-dir DIR     node directory holding the secret files",
         "                     (default: server.toml's directory, else ~/.grin/<chain>)",
-        "  --network NAME     mainnet/testnet/floonet for the peer probe",
+        "  --network NAME     mainnet/testnet/floonet (node defaults + peer probe)",
         "  --timeout SECONDS  P2P probe timeout",
         "",
     ]
@@ -2400,6 +2468,21 @@ COMMANDS = {
 }
 
 
+class _NetworkAction(argparse.Action):
+    """--network also selects that network's node directory and URL, unless
+    they are given explicitly (before or after it)."""
+
+    def __call__(self, parser, namespace, value, option_string=None):
+        setattr(namespace, self.dest, value)
+        if value == NETWORK_DEFAULT:
+            return
+        node_dir, url = network_defaults(value)
+        if namespace.node_dir == str(DEFAULT_DIR):
+            namespace.node_dir = str(node_dir)
+        if namespace.url == DEFAULT_URL:
+            namespace.url = url
+
+
 def build_parser():
     ap = argparse.ArgumentParser(
         description="grin_wand: a dependency-free magic wand for a Grin node "
@@ -2415,8 +2498,9 @@ def build_parser():
                          "%(default)s; server.toml's directory when found, "
                          "else the OS home dir ~/.grin/<chain>)")
     ap.add_argument("--network", choices=("mainnet", "testnet", "floonet"),
-                    default="mainnet",
-                    help="network for the peer probe magic/P2P port (default: mainnet)")
+                    default=NETWORK_DEFAULT, action=_NetworkAction,
+                    help="network: peer probe magic/P2P port, and the default "
+                         "node directory and URL (default: %(default)s)")
     ap.add_argument("--timeout", type=float, default=10.0,
                     help="timeout in seconds for the peer P2P probe (default: %(default)s)")
     ap.add_argument("--genesis", help="peer probe: override genesis hash for the Hand")
