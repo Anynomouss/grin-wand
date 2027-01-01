@@ -78,6 +78,23 @@ python grin_wand.py --node-dir "C:\Grin\main" status
 python grin_wand.py --network testnet peer 1.2.3.4:13414
 ```
 
+## Graphical page
+
+```
+python grin_wand_gui.py
+```
+
+Opens a console-style page in your browser with the same commands as buttons
+and forms. Standard library only. It shows the exact command above each
+result, listens on 127.0.0.1 only and needs the random key from its address.
+
+`python build_pyz.py` packs everything into one small file, `grin_wand.pyz`:
+
+```
+python grin_wand.pyz          # the page
+python grin_wand.pyz tip      # the command line
+```
+
 ## How it connects
 
 A Grin node serves two JSON-RPC namespaces on one HTTP port (mainnet 3413):
