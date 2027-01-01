@@ -13,9 +13,61 @@ continuations break there). Chain-data examples use real mainnet values taken
 from [grin-rfc 0007 (node API v2)](https://github.com/mimblewimble/grin-rfcs/blob/master/text/0007-node-api-v2.md).
 
 ```
+# help / decoration (no node needed)
+python grin_wand.py -h
+python grin_wand.py help
+python grin_wand.py help reorg
 python grin_wand.py info
+
+# --- GRIN NODE OWNER API ---
+python grin_wand.py status
+python grin_wand.py peers
+python grin_wand.py validate --assume-valid
+python grin_wand.py compact
+python grin_wand.py ban 70.50.33.130:3414
+python grin_wand.py unban 70.50.33.130:3414
+
+# --- GRIN NODE FOREIGN API ---
 python grin_wand.py tip
+python grin_wand.py version
+python grin_wand.py block 374274
+python grin_wand.py block 000001e16cb374e38c979c353a0aaffbf5b939da7688f69ad99efda6c112ea9b
+python grin_wand.py block 374274 --raw
+python grin_wand.py header 00000100c54dcb7a9cbb03aaf55da511aca2c98b801ffd45046b3991e4f697f9
+python grin_wand.py blocks 374274 376150 --max 2
+python grin_wand.py kernel 09c868a2fed619580f296e91d2819b6b3ae61ab734bf3d9c3eafa6d9700f00361b
+python grin_wand.py outputs 376150 376154
+python grin_wand.py pmmr 374274 376150
+python grin_wand.py utxo --limit 20
+python grin_wand.py utxo --sum --page 1000
+python grin_wand.py mempool
+python grin_wand.py push-tx tx.json
+python grin_wand.py push-tx tx.json --fluff
+python grin_wand.py difficulty
+python grin_wand.py difficulty --blocks 120
+
+# --- EXTRA FUNCTIONALITY ---
+python grin_wand.py peer 70.50.33.130:3414
+python grin_wand.py peer 70.50.33.130:3414 --no-probe
+python grin_wand.py peerreport --probe 10
+python grin_wand.py peerreport --probe 20 --geo --map peers.html --limit 100
+python grin_wand.py raw get_kernel '["09c868a2fed619580f296e91d2819b6b3ae61ab734bf3d9c3eafa6d9700f00361b", null, null]'
+python grin_wand.py raw get_connected_peers --api owner
 python grin_wand.py price
+python grin_wand.py summary
+
+# reorg watcher: one-shot (cron) vs live monitor
+python grin_wand.py reorg
+python grin_wand.py reorg --show 10
+python grin_wand.py reorg --no-graph
+python grin_wand.py reorg --reset
+python grin_wand.py reorg --watch
+python grin_wand.py reorg --watch 30
+
+# global options (before the command)
+python grin_wand.py --url http://127.0.0.1:3413 tip
+python grin_wand.py --node-dir "C:\Grin\main" status
+python grin_wand.py --network testnet peer 1.2.3.4:13414
 ```
 
 ## How it connects
