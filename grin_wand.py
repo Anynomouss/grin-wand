@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 r"""author: Anynomous + Lumo AI, # SPDX-License-Identifier: Apache-2.0`.
+grin_wand.py is a dependency-free magic wand for the Grin node API v2
 (JSON-RPC 2.0), plus a P2P liveness probe, a network-wide peer report
 (markdown/geo/map), a CoinGecko price lookup, a network summary fetch,
 a difficulty viewer, a live reorg monitor with an animated chain ribbon
@@ -47,8 +48,10 @@ Commands, grouped the same way as `python grin_wand.py help` prints them:
     utxo [--limit N] [--sum]     walk unspent outputs
     mempool                      pool sizes + unconfirmed txs
     push-tx <tx.json> [--fluff]  broadcast a transaction
-    difficulty [--blocks N]      network difficulty: tip total + recent
-                                 per-block trend
+    difficulty [--blocks N] [--graph]
+                                 network difficulty: tip total + recent
+                                 per-block trend; --graph draws a one-line
+                                 Unicode sparkline of the per-block values
 
 ## EXTRA FUNCTIONALITY
     peer <addr:port>             is one specific peer online? (P2P handshake)
@@ -78,10 +81,28 @@ Commands, grouped the same way as `python grin_wand.py help` prints them:
 
 Every command's --help ends with a usage example and the equivalent raw curl
 call on ONE line (multi-line backslash continuations break on Windows
-shells when pasted). Chain-data examples use real mainnet values taken from
-grin-rfc 0007 (node API v2): block 374274, header hash of block 374336,
-the coinbase kernel excess at height 374557, outputs of heights
-376150..376154. Only the standard library is used.
+shells when pasted). The curl line is generated for the platform you are
+on:
+  * Windows: curl.exe (PowerShell's `curl` is a PowerShell alias for
+    Invoke-WebRequest, which has no -u option), the secret read with
+    PowerShell's $(Get-Content ...). The JSON body is PIPED into curl's
+    stdin ('{"jsonrpc":...}' | curl.exe ... --data-binary '@-') instead of
+    being passed as an argument: PowerShell 5.1 strips every embedded
+    double quote from arguments handed to native programs (so --data
+    '{...}' arrives as {jsonrpc:...} and the node answers 'Invalid request
+    body: key must be a string'), while PowerShell 7.3+ passes arguments
+    verbatim (so backslash-escaping \" breaks there). The stdin pipe works
+    identically on every PowerShell version.
+  * elsewhere: plain curl with $(cat ...) and --data '{...}'.
+The secret path in the curl line comes from the same node-directory
+discovery this tool uses at runtime (--node-dir / server.toml /
+~/.grin/<chain>), so the example always points at the file the tool would
+actually read.
+
+Chain-data examples use real mainnet values taken from grin-rfc 0007
+(node API v2): block 374274, header hash of block 374336, the coinbase
+kernel excess at height 374557, outputs of heights 376150..376154.
+Only the standard library is used.
 """
 
 from __future__ import annotations
@@ -245,6 +266,10 @@ REORG_RIBBON_KEEP = 600  ## ribbon heights retained in the state file
 ## Side-chain glyphs beyond the first reorg: depth numbering made visible.
 _BRANCH_MARKS = "23456789ABCDEFGHJK"
 
+## Sparkline glyphs for `difficulty --graph`: eight ascending Unicode block
+## characters, one per value, scaled between min and max of the series.
+SPARK_LEVELS = "▁▂▃▄▅▆▇█"
+
 ## Real mainnet values for examples (source: grin-rfc 0007, node API v2).
 EXAMPLE_BLOCK_HEIGHT = 374274
 EXAMPLE_BLOCK_HASH = "000001e16cb374e38c979c353a0aaffbf5b939da7688f69ad99efda6c112ea9b"
@@ -393,6 +418,27 @@ def iso_utc(epoch):
     if not epoch:
         return ""
     return time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(int(epoch)))
+
+
+def sparkline(values):
+    """One-line graph of a numeric series: one Unicode block glyph per value
+    (SPARK_LEVELS, lowest to highest), linearly scaled between the series'
+    own min and max. Stdlib-only, no terminal escape codes: it is plain text
+    that pastes into a chat, a log file or a README. If every value is equal
+    the series is drawn flat at the middle level rather than all-bottom."""
+    if not values:
+        return ""
+    lo, hi = min(values), max(values)
+    span = hi - lo
+    steps = len(SPARK_LEVELS) - 1
+    chars = []
+    for v in values:
+        if span == 0:
+            idx = steps // 2
+        else:
+            idx = int(round((v - lo) / span * steps))
+        chars.append(SPARK_LEVELS[idx])
+    return "".join(chars)
 
 
 ###############################
@@ -946,16 +992,49 @@ def cmd_peerreport(args):
 ## No curl example exists for `peer` or `info`: the first speaks the P2P
 ## protocol, the second only prints -- neither is an HTTP call.
 
-FOREIGN_SECRET_HINT = "$(cat ~/.grin/main/.foreign_api_secret)"
-OWNER_SECRET_HINT = "$(cat ~/.grin/main/.api_secret)"
+IS_WINDOWS = os.name == "nt"
+
+
+def _secret_path(api):
+    """Absolute path of the secret file for a namespace, from the DYNAMICALLY
+    discovered node directory (server.toml's directory, else ~/.grin/<chain>,
+    which Path.home() resolves per OS) -- the same directory the tool itself
+    reads at runtime, not a hardcoded '~/.grin/main'."""
+    return pathlib.Path(DEFAULT_DIR) / SECRET_FILES[api]
+
+
+def _secret_hint(api):
+    """Shell expression that yields the secret file's content, for the
+    platform this help is printed on: PowerShell's $(Get-Content ...) on
+    Windows, $(cat ...) elsewhere. The path inside it is the discovered one."""
+    path = _secret_path(api)
+    if IS_WINDOWS:
+        return f"$(Get-Content '{path}')"
+    return f"$(cat '{path}')"
 
 
 def _curl(api, method, params):
-    """One-line curl: exactly what the CLI sends, pasted as a single command."""
+    """One-line curl: exactly what the CLI sends, pasted as a single command.
+
+    Platform-aware. On Windows the binary must be curl.exe: PowerShell's own
+    `curl` is an alias for Invoke-WebRequest, which has no -u option (hence
+    the earlier 'parameter name u is ambiguous' error). The JSON body is
+    PIPED into curl's stdin rather than passed as an argument, because
+    PowerShell strips embedded double quotes when it hands arguments to a
+    native program: --data '{"jsonrpc":"2.0"}' arrives at curl.exe as
+    {jsonrpc:2.0} and the node answers 'Invalid request body: key must be a
+    string'. Backslash-escaping the inner quotes fixes Windows PowerShell
+    5.1 but breaks PowerShell 7.3+ (which passes arguments verbatim), so the
+    stdin pipe -- version-independent -- is the safe route.
+    Elsewhere: plain curl, $(cat ...), --data with the JSON body inline."""
     body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
                       separators=(",", ":"))
-    secret = OWNER_SECRET_HINT if api == "owner" else FOREIGN_SECRET_HINT
-    return (f"curl -u grin:{secret} -H 'Content-Type: application/json' "
+    secret = _secret_hint(api)
+    if IS_WINDOWS:
+        return (f"'{body}' | curl.exe -u \"grin:{secret}\" "
+                f"-H \"Content-Type: application/json\" -X POST "
+                f"--data-binary '@-' {DEFAULT_URL}/v2/{api}")
+    return (f"curl -u 'grin:{secret}' -H 'Content-Type: application/json' "
             f"-X POST --data '{body}' {DEFAULT_URL}/v2/{api}")
 
 
@@ -1097,9 +1176,16 @@ Grin recalculates difficulty every block, so single values wiggle -- the
 average and the trend are the informative part. Each block shown costs one
 header call, so keep --blocks reasonable.
 
+--graph adds a one-line sparkline of the same per-block values, oldest on
+the left: one Unicode block character per block, scaled between the
+lowest and highest value in the series. Plain text (no terminal escapes),
+so it pastes into a chat, a log or a README. Low/high values are printed
+under it so the glyph scale is never a guess.
+
 example:
   python grin_wand.py difficulty
   python grin_wand.py difficulty --blocks 120
+  python grin_wand.py difficulty --blocks 60 --graph
 
 curl (one line each):
 {_curl('foreign', 'get_tip', [])}
@@ -1461,7 +1547,8 @@ def cmd_difficulty(args):
     added to the running total. Educational note: Grin recalculates
     difficulty every block (a dampened moving-average design), so
     single-block values wiggle -- the average and the trend are the signal,
-    not any one number."""
+    not any one number. With --graph a one-line sparkline of the same values
+    is drawn, oldest on the left, with the low/high numbers under it."""
     foreign = _rpc("foreign", args)
     tip = foreign.call("get_tip") or {}
     height = int(tip.get("height") or 0)
@@ -1523,6 +1610,19 @@ def cmd_difficulty(args):
         trend = "steady"
     print(f"-- last {len(vals)} block(s): avg {avg:,.0f}, "
           f"min {min(vals):,}, max {max(vals):,} -- trend: {trend}")
+
+    if args.graph:
+        ## rows are newest-first; reverse so the graph reads left-to-right
+        ## oldest -> newest, matching the chain's own direction.
+        series = [d for _, d, _ in reversed(rows) if d is not None]
+        if series:
+            print()
+            print(f"  difficulty sparkline (blocks {lowest}..{height}, "
+                  "oldest -> newest):")
+            print("  " + sparkline(series))
+            print(f"  low {min(series):,}   high {max(series):,}")
+            print("  legend: lowest block is the first glyph, highest the "
+                  f"last ({SPARK_LEVELS[0]} .. {SPARK_LEVELS[-1]})")
 
 
 def cmd_peers(args):
@@ -2159,7 +2259,7 @@ COMMAND_GROUPS = [
         ("utxo", "scan unspent outputs"),
         ("mempool", "pool sizes + unconfirmed txs"),
         ("push-tx", "broadcast a transaction JSON file"),
-        ("difficulty", "network difficulty (total + recent block trend)"),
+        ("difficulty", "network difficulty (total + recent block trend, --graph sparkline)"),
     ]),
     ("## EXTRA FUNCTIONALITY  (probes, market data, watchers, decoration)", [
         ("peer", "is one specific peer online? (P2P handshake + owner API)"),
@@ -2211,6 +2311,11 @@ def grouped_overview_text():
         lines.append("")
     lines.append("Per-command manuals with example + equivalent curl call:")
     lines.append("  python grin_wand.py help <command>    (same as <command> --help)")
+    lines.append("  curl lines are generated for this platform "
+                 + ("(curl.exe, PowerShell Get-Content, JSON body piped via "
+                    "stdin)" if IS_WINDOWS else "(curl, $(cat ...))")
+                 + " and use the discovered node dir:")
+    lines.append(f"  {DEFAULT_DIR}")
     return "\n".join(lines)
 
 
@@ -2326,6 +2431,9 @@ def build_parser():
             HELP_DIFFICULTY)
     p.add_argument("--blocks", type=int, default=30,
                    help="recent headers to show (default: %(default)s)")
+    p.add_argument("--graph", action="store_true",
+                   help="also draw a one-line Unicode sparkline of the "
+                        "per-block difficulty (oldest on the left)")
     add("peers", "connected and known peers (owner API)", HELP_PEERS)
     p = add("peer", "is one specific peer online?", HELP_PEER)
     p.add_argument("addr", help="host:port, e.g. 70.50.33.130:3414")
