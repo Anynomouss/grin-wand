@@ -1,0 +1,2297 @@
+#!/usr/bin/env python3
+r"""author: Anynomous + Lumo AI, # SPDX-License-Identifier: Apache-2.0`.
+
+grin_wand.py is dependency-free magic wand comand line tool for the 
+Grin node API v2(JSON-RPC 2.0).
+In addition to interfacing regular API calls, the tool provies example curl commands
+as well as functionality that goes beyond the grin node API.
+Extra functionality includes a P2P liveness probe, a network-wide peer report
+(markdown/geo/map), a CoinGecko price lookup, a network summary fetch,
+a difficulty viewer, a live reorg monitor with an animated chain ribbon
+(main chain + orphaned side chains), fork diagrams, a depth chart, and a
+decorative ASCII info screen.
+
+A Grin node serves two namespaces on one HTTP port (mainnet 3413, testnet 13413):
+
+    /v2/foreign   public chain data + tx broadcast   (secret: .foreign_api_secret)
+    /v2/owner     node status, peers, maintenance    (secret: .api_secret)
+
+Both use HTTP Basic auth with the user name "grin" and the content of the
+secret file as password. Secret files live in the node directory, right
+next to server.toml. Every reply wraps the application result as
+{"Ok": ...} or {"Err": ...}; this tool unwraps it and raises on "Err".
+
+Node directory and URL defaults, in order of precedence:
+    1. --url / --node-dir on the command line
+    2. environment: GRIN_NODE_URL / GRIN_HOME / GRIN_CHAIN
+    3. server.toml in the CURRENT directory (if present, the API address
+       is read from [server] api_http_addr)
+    4. the per-user node directory: ~/.grin/<chain>  -- grin uses the home
+       folder on every operating system; Path.home() resolves it per-OS
+       (C:\Users\<name> on Windows, /home/<name> on Linux, /Users/<name>
+       on macOS), so no manual OS branching is needed.
+
+Commands, grouped the same way as `python grin_wand.py help` prints them:
+
+## GRIN NODE OWNER API
+    status                       sync state, tip, connections
+    peers                        connected + known peers
+    validate [--assume-valid]    verify chain state
+    compact                      compact chain state
+    ban / unban <addr:port>      peer list maintenance
+
+## GRIN NODE FOREIGN API
+    tip                          fork tip
+    version                      node + block header version
+    block <h|hash> [--raw]       one block by height or hash
+    header <h|hash>              just the header
+    blocks <a> <b>               block/header range
+    kernel <excess-hex>          locate a kernel
+    outputs <a> <b>              outputs created in a height range
+    pmmr <start> [end]           PMMR indices for a height range
+    utxo [--limit N] [--sum]     walk unspent outputs
+    mempool                      pool sizes + unconfirmed txs
+    push-tx <tx.json> [--fluff]  broadcast a transaction
+    difficulty [--blocks N]      network difficulty: tip total + recent
+                                 per-block trend
+
+## EXTRA FUNCTIONALITY
+    peer <addr:port>             is one specific peer online? (P2P handshake)
+    peerreport                   all peers: version/height/online, markdown
+                                 table; --geo adds country/coords, --map FILE
+                                 writes a Leaflet HTML map (like world.grin.money)
+    raw <method> [json-params]   call any method directly (--api foreign|owner)
+    price                        grin price in BTC and USD from CoinGecko
+                                 (no node needed)
+    summary                      curated network stats from world.grin.money;
+                                 compares our tip against the network tip
+                                 when a node is reachable
+    reorg                        watch the chain tip for reorgs.
+                                 --watch runs LIVE until Ctrl+C: repolls at
+                                 --watch <seconds> (default 60) and repaints
+                                 the terminal with a dashboard -- a chain
+                                 ribbon that grows one glyph per new block
+                                 (1 = main chain, 2/3/... = orphaned side
+                                 chains), the event list, per-event digit
+                                 fork diagrams and a '#' depth chart.
+                                 Without --watch it runs ONE cycle and exits
+                                 (cron-friendly). State persists in a JSON
+                                 file either way.
+    info                         ASCII art of the Grin cat + motto + links
+    help [command]               grouped overview, or the manual of one command
+
+Every command's --help ends with a usage example and the equivalent raw curl
+call on ONE line (multi-line backslash continuations break on Windows
+shells when pasted). Chain-data examples use real mainnet values taken from
+grin-rfc 0007 (node API v2): block 374274, header hash of block 374336,
+the coinbase kernel excess at height 374557, outputs of heights
+376150..376154. Only the standard library is used.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import html
+import ipaddress
+import json
+import os
+import pathlib
+import random
+import re
+import socket
+import struct
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+##############################################################
+## Configuration and constants
+##############################################################
+
+## Chain selection for directory discovery and the P2P probe.
+GRIN_CHAIN = os.environ.get("GRIN_CHAIN", "main")
+
+## Fallback URL when neither the environment nor a server.toml says otherwise.
+URL_FALLBACK = "http://127.0.0.1:3413"
+
+SECRET_FILES = {"owner": ".api_secret", "foreign": ".foreign_api_secret"}
+
+
+def find_server_toml():
+    r"""Locate the node's server.toml the same way grin itself does: current
+    directory first, then the per-user node directory. GRIN_HOME overrides
+    the latter. Path.home() already resolves to the OS-specific home
+    folder (C:\Users\<name> / /home/<name> / /Users/<name>)."""
+    candidates = [pathlib.Path.cwd() / "server.toml"]
+    if os.environ.get("GRIN_HOME"):
+        candidates.append(pathlib.Path(os.environ["GRIN_HOME"]) / "server.toml")
+    candidates.append(pathlib.Path.home() / ".grin" / GRIN_CHAIN / "server.toml")
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def read_api_addr(toml_path):
+    """Pull [server] api_http_addr = "127.0.0.1:3413" out of server.toml --
+    the one setting this tool needs. A targeted regex avoids a TOML
+    dependency on Python < 3.11 (tomllib only ships with 3.11+)."""
+    try:
+        text = toml_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    match = re.search(r'api_http_addr\s*=\s*["\']([^"\']+)["\']', text)
+    return match.group(1).strip() if match else None
+
+
+def discover_defaults():
+    """Default node directory and API URL from server.toml when it can be
+    found; documented fallbacks otherwise. --url / --node-dir always win."""
+    toml_path = find_server_toml()
+    if toml_path is not None:
+        addr = read_api_addr(toml_path)
+        if addr:
+            url = addr if addr.startswith("http") else "http://" + addr
+            return toml_path.parent, url.rstrip("/")
+    return pathlib.Path.home() / ".grin" / GRIN_CHAIN, URL_FALLBACK
+
+
+DEFAULT_DIR, DEFAULT_URL = discover_defaults()
+if os.environ.get("GRIN_NODE_URL"):
+    DEFAULT_URL = os.environ["GRIN_NODE_URL"]
+
+## P2P wire constants (from grin p2p/src/msg.rs, types.rs, handshake.rs).
+P2P_MAGIC = {"mainnet": bytes([97, 61]),    ## 0x61 0x3d
+             "testnet": bytes([83, 59]),    ## 0x53 0x3b
+             "floonet": bytes([73, 43])}    ## 0x49 0x2b
+P2P_PORT = {"mainnet": 3414, "testnet": 13414, "floonet": 15001}
+
+T_ERROR = 0
+T_HAND = 1
+T_SHAKE = 2
+T_PING = 3
+T_PONG = 4
+T_BANREASON = 18
+
+P2P_HEADER_LEN = 11                          ## magic[2] + type[1] + len[u64 BE]
+P2P_MAX_BODY = 4 * 1024 * 1024
+
+P2P_BAN_REASONS = {0: "None", 1: "BadBlock", 2: "BadCompactBlock",
+                   3: "BadBlockHeader", 4: "BadTxHashSet", 5: "ManualBan",
+                   6: "FraudHeight", 7: "BadHandshake"}
+
+CAP_HEADER_HIST = 1
+CAP_TXHASHSET_HIST = 2
+CAP_PEER_LIST = 4
+CAP_TX_KERNEL_HASH = 8
+CAP_PIBD_HIST = 16
+CAP_BLOCK_HIST = 32
+CAP_PIBD_HIST_1 = 64
+P2P_CAP_DEFAULT = (CAP_HEADER_HIST | CAP_TXHASHSET_HIST | CAP_PEER_LIST
+                   | CAP_TX_KERNEL_HASH | CAP_PIBD_HIST | CAP_PIBD_HIST_1)
+
+## Field widths measured against a live mainnet node (handshake calibration):
+## ProtocolVersion serialises in 4 bytes, user_agent length prefix in 8 bytes.
+P2P_VERSION_WIDTH = 4
+P2P_STRLEN_WIDTH = 8
+
+## Keep short: the receiver caps the whole Hand at 128 bytes.
+P2P_USER_AGENT = "MW/Grin p2p-probe"
+
+## Mainnet genesis (height 0), fallback when no node is reachable for params.
+MAINNET_GENESIS = "40adad0aec27797b48840aa9e00472015c21baea118ce7a2ff1a82c0f8f5bf82"
+
+## Free IP geolocation used by `peerreport --geo`. Batch endpoint, no key.
+## Sending peer IPs there shares publicly-known node addresses with a third
+## party -- that is why --geo is opt-in.
+IPAPI_BATCH_URL = ("http://ip-api.com/batch"
+                   "?fields=status,message,country,city,lat,lon,isp,query")
+IPAPI_BATCH_SIZE = 100       ## max per request
+IPAPI_RATE_NOTE = "ip-api.com batch allows ~15 requests/minute"
+
+## CoinGecko public price endpoint (no API key needed for occasional calls).
+## grin's CoinGecko id is simply 'grin'; we always show BTC and USD.
+COINGECKO_PRICE_URL = ("https://api.coingecko.com/api/v3/simple/price"
+                       "?ids=grin&vs_currencies=btc,usd&include_24hr_change=true")
+
+## Community network summary. Observed response schema (2026-12):
+##   updated             unix timestamp of the site's last sample (omitted in
+##                       our output: the user knows when they ran the command)
+##   tip_height          network tip height
+##   current_hashrate    network hashrate in GPS (graphs per second)
+##   current_difficulty  current network difficulty
+##   current_kernels     total kernel count in the chain
+##   current_outputs     total output count in the chain
+##   current_mempool     transactions waiting in the mempool
+##   current_utxo        unspent output count
+SUMMARY_URL = "https://world.grin.money/api/summary"
+
+## Reorg monitor: state file and limits. Tips are kept to bound the file;
+## REORG_MAX_DEPTH caps how deep the header walk-back searches (1 day of
+## blocks on mainnet). REORG_GRAPH_LEAD/CAP shape the fork diagrams.
+## REORG_WATCH_DEFAULT is the poll interval (seconds) of `reorg --watch`;
+## mainnet produces about one block per minute, so 60 tracks every block.
+## The ribbon (live chain drawing) keeps REORG_RIBBON_KEEP heights in the
+## state file and draws the last REORG_RIBBON_WINDOW of them.
+REORG_STATE_DEFAULT = "grin_reorgs.json"
+REORG_KEEP_TIPS = 512
+REORG_MAX_DEPTH = 1440
+REORG_GRAPH_LEAD = 5     ## surviving blocks drawn before the fork point
+REORG_GRAPH_CAP = 20     ## max glyphs drawn per branch line
+REORG_BAR_WIDTH = 30     ## max characters in a depth bar (number stays exact)
+REORG_WATCH_DEFAULT = 60
+REORG_RIBBON_WINDOW = 80 ## glyphs drawn in the live chain ribbon
+REORG_RIBBON_KEEP = 600  ## ribbon heights retained in the state file
+
+## Side-chain glyphs beyond the first reorg: depth numbering made visible.
+_BRANCH_MARKS = "23456789ABCDEFGHJK"
+
+## Real mainnet values for examples (source: grin-rfc 0007, node API v2).
+EXAMPLE_BLOCK_HEIGHT = 374274
+EXAMPLE_BLOCK_HASH = "000001e16cb374e38c979c353a0aaffbf5b939da7688f69ad99efda6c112ea9b"
+EXAMPLE_HEADER_HASH = "00000100c54dcb7a9cbb03aaf55da511aca2c98b801ffd45046b3991e4f697f9"
+EXAMPLE_KERNEL_EXCESS = "09c868a2fed619580f296e91d2819b6b3ae61ab734bf3d9c3eafa6d9700f00361b"
+EXAMPLE_OUTPUT_RANGE = (376150, 376154)
+
+
+class GrinError(RuntimeError):
+    """Transport failure, JSON-RPC error, or an application-level {"Err": ...}."""
+
+
+##############################################################
+## JSON-RPC client (GrinRPC)
+##############################################################
+
+class GrinRPC:
+    """Tiny JSON-RPC 2.0 client for one Grin node API namespace."""
+
+    def __init__(self, api: str = "foreign", url: str = DEFAULT_URL,
+                 node_dir=pathlib.Path(DEFAULT_DIR), timeout: float = 60.0):
+        if api not in SECRET_FILES:
+            raise ValueError("api must be 'owner' or 'foreign'")
+        self.url = url.rstrip("/") + f"/v2/{api}"
+        self.timeout = timeout
+        self._id = 0
+        self._auth = None
+        secret = pathlib.Path(node_dir) / SECRET_FILES[api]
+        if secret.is_file():
+            token = secret.read_text().strip()
+            self._auth = "Basic " + base64.b64encode(f"grin:{token}".encode()).decode()
+
+    def call(self, method: str, params=None):
+        """POST one JSON-RPC request and return the unwrapped result."""
+        self._id += 1
+        payload = {
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": [] if params is None else params,
+            "id": self._id,
+        }
+        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        if self._auth:
+            headers["Authorization"] = self._auth
+        req = urllib.request.Request(self.url, data=json.dumps(payload).encode(),
+                                     headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                reply = json.load(resp)
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode(errors="replace")[:300]
+            raise GrinError(f"HTTP {exc.code} {exc.reason} from {self.url}: {body}") from None
+        except urllib.error.URLError as exc:
+            raise GrinError(f"cannot reach {self.url}: {exc.reason}") from None
+
+        if "error" in reply:  ## protocol-level error: unknown method, bad params
+            raise GrinError(f"JSON-RPC error from {method}: {reply['error']}")
+        result = reply.get("result")
+        if isinstance(result, dict):
+            if "Ok" in result:
+                return result["Ok"]
+            if "Err" in result:
+                raise GrinError(f"{method} -> {result['Err']}")
+        return result
+
+
+##############################################################
+## Practical helpers (chain data)
+##############################################################
+
+def iter_unspent_outputs(rpc: GrinRPC, page: int = 1000, include_proof: bool = False):
+    """Yield every unspent output, paging through the output PMMR.
+    get_unspent_outputs returns OutputListing:
+        {"highest_index": N, "last_retrieved_index": M, "outputs": [...]}
+    start_index is a PMMR index, not an offset, so the next page starts at
+    last_retrieved_index + 1. Keep include_proof=False unless you need the
+    rangeproof: it multiplies the response size."""
+    start = 0
+    while True:
+        res = rpc.call("get_unspent_outputs", [start, None, page, include_proof])
+        outs = res.get("outputs") or []
+        yield from outs
+        last = res.get("last_retrieved_index")
+        highest = res.get("highest_index")
+        if not outs or last is None or highest is None or last >= highest:
+            return
+        start = last + 1
+
+
+def block_ref_to_params(ref: str):
+    """Build the [height, hash, commit] triple get_block / get_header expect."""
+    if ref.isdigit():
+        return [int(ref), None, None]
+    return [None, ref, None]
+
+
+def split_host_port(addr: str):
+    """'70.50.33.130:3414' -> ('70.50.33.130', 3414); raises on bad input."""
+    host, _, port = addr.rpartition(":")
+    if not host or not port.isdigit():
+        raise ValueError(f"expected host:port, got {addr!r}")
+    return host, int(port)
+
+
+def iso_utc(epoch):
+    """Unix timestamp -> 'YYYY-MM-DD HH:MM:SS UTC' (empty for 0/None)."""
+    if not epoch:
+        return ""
+    return time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(int(epoch)))
+
+
+##############################################################
+## Peer liveness: Grin P2P handshake ping
+##############################################################
+## Self-contained: talks the binary P2P protocol to a peer's P2P port. Nothing
+## here touches the JSON-RPC classes above. ONLINE is decided at TCP-accept
+## time; the handshake outcome and Pong are reported as characteristics.
+
+
+class ProbeStop(Exception):
+    """Protocol conversation ended early; carries a machine tag plus human text."""
+
+    def __init__(self, tag, human):
+        super().__init__(human)
+        self.tag = tag
+        self.human = human
+
+
+def p2p_enc_uint(value, width):
+    return int(value).to_bytes(width, "big")
+
+
+def p2p_enc_addr(host, port):
+    """PeerAddr: 0x00 | ipv4[4] | port[u16], or 0x01 | ipv6[16] | port[u16]."""
+    ip = ipaddress.ip_address(host)
+    if ip.version == 4:
+        return b"\x00" + ip.packed + struct.pack(">H", port)
+    return b"\x01" + ip.packed + struct.pack(">H", port)
+
+
+def p2p_pack_message(magic, msg_type, body):
+    return magic + bytes([msg_type]) + struct.pack(">Q", len(body)) + body
+
+
+def p2p_pack_hand(params):
+    """Hand = version[4] | capabilities[u32] | nonce[u64] | difficulty[u64]
+    | sender_addr | receiver_addr | user_agent[len-prefixed] | genesis[32]."""
+    ua = params["user_agent"].encode("utf-8")
+    return b"".join([
+        p2p_enc_uint(params["version"], P2P_VERSION_WIDTH),
+        p2p_enc_uint(params["capabilities"], 4),
+        p2p_enc_uint(params["nonce"], 8),
+        p2p_enc_uint(params["difficulty"], 8),
+        p2p_enc_addr(*params["sender"]),
+        p2p_enc_addr(*params["receiver"]),
+        p2p_enc_uint(len(ua), P2P_STRLEN_WIDTH),
+        ua,
+        bytes.fromhex(params["genesis"]),
+    ])
+
+
+def p2p_pack_ping(difficulty, height):
+    """Ping/Pong body = total_difficulty[u64] | height[u64]."""
+    return p2p_enc_uint(difficulty, 8) + p2p_enc_uint(height, 8)
+
+
+def p2p_parse_ping_pong(body):
+    return {"total_difficulty": int.from_bytes(body[0:8], "big"),
+            "height": int.from_bytes(body[8:16], "big")}
+
+
+def p2p_parse_shake(body):
+    r_pos = 0
+
+    def take(n):
+        nonlocal r_pos
+        if r_pos + n > len(body):
+            raise ValueError("Shake body too short")
+        out = body[r_pos:r_pos + n]
+        r_pos += n
+        return out
+
+    shake = {"version": int.from_bytes(take(P2P_VERSION_WIDTH), "big"),
+             "capabilities": int.from_bytes(take(4), "big"),
+             "total_difficulty": int.from_bytes(take(8), "big")}
+    ua_len = int.from_bytes(take(P2P_STRLEN_WIDTH), "big")
+    ua = take(ua_len).decode("utf-8")
+    shake["genesis"] = take(32).hex()
+    if r_pos != len(body):
+        raise ValueError("trailing bytes in Shake body")
+    shake["user_agent"] = ua
+    return shake
+
+
+def p2p_recv_exact(sock, n):
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            return None   ## orderly close by the peer
+        buf += chunk
+    return bytes(buf)
+
+
+def p2p_recv_message(sock, magic):
+    head = p2p_recv_exact(sock, P2P_HEADER_LEN)
+    if head is None:
+        raise ProbeStop("CLOSED_BY_PEER", "connection closed by the peer")
+    if head[:2] != magic:
+        raise ProbeStop("NOT_A_GRIN_NODE",
+                        f"wrong magic {head[:2].hex()} (expected {magic.hex()}): "
+                        "the port is occupied by a non-Grin service")
+    msg_type = head[2]
+    msg_len = struct.unpack(">Q", head[3:11])[0]
+    if msg_len > P2P_MAX_BODY:
+        raise ProbeStop("MALFORMED", f"msg_len {msg_len} exceeds sanity cap")
+    body = p2p_recv_exact(sock, msg_len)
+    if body is None:
+        raise ProbeStop("CLOSED_BY_PEER", "connection closed mid-message")
+    return msg_type, body
+
+
+def p2p_ban_text(body):
+    if len(body) >= 4:
+        code = int.from_bytes(body[:4], "big", signed=True)
+        return P2P_BAN_REASONS.get(code, f"unknown({code})")
+    return "incomplete"
+
+
+def p2p_read_shake(sock, params):
+    seen = 0
+    while True:
+        msg_type, body = p2p_recv_message(sock, params["magic"])
+        if msg_type == T_SHAKE:
+            shake = p2p_parse_shake(body)
+            if shake["genesis"].lower() != params["genesis"].lower():
+                raise ProbeStop("WRONG_NETWORK",
+                                f"peer genesis {shake['genesis'][:16]}..., ours "
+                                f"{params['genesis'][:16]}...: other network or fork")
+            return shake
+        if msg_type == T_BANREASON:
+            raise ProbeStop("BANNED", f"peer banned us: {p2p_ban_text(body)}")
+        if msg_type == T_ERROR:
+            raise ProbeStop("REJECTED", f"peer sent Error message: {body[:64].hex()}")
+        seen += 1
+        if seen > 8:
+            raise ProbeStop("NO_SHAKE", "no Shake after 8 messages")
+
+
+def p2p_exchange_ping(sock, params, timeout):
+    """Send Ping, wait for Pong. Answers the peer's own Ping politely if one
+    arrives while we are waiting."""
+    started = time.monotonic()
+    sock.sendall(p2p_pack_message(params["magic"], T_PING,
+                                  p2p_pack_ping(params["difficulty"], params["height"])))
+    deadline = started + timeout
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ProbeStop("NO_PONG", "no Pong within the timeout")
+        sock.settimeout(remaining)
+        msg_type, body = p2p_recv_message(sock, params["magic"])
+        if msg_type == T_PONG:
+            return p2p_parse_ping_pong(body), time.monotonic() - started
+        if msg_type == T_PING:
+            sock.sendall(p2p_pack_message(params["magic"], T_PONG,
+                                          p2p_pack_ping(params["difficulty"],
+                                                        params["height"])))
+        elif msg_type == T_BANREASON:
+            raise ProbeStop("BANNED", f"peer banned us: {p2p_ban_text(body)}")
+        elif msg_type == T_ERROR:
+            raise ProbeStop("REJECTED", f"peer sent Error message: {body[:64].hex()}")
+
+
+def peer_chain_params(args):
+    """Genesis/height/difficulty for the Hand. Uses the node if reachable;
+    falls back to the built-in genesis constant and zeros otherwise, with
+    warnings. Explicit --genesis/--height/--difficulty always win."""
+    warnings = []
+    genesis, height, difficulty = args.genesis, args.height, args.difficulty
+    if genesis is None or height is None or difficulty is None:
+        try:
+            foreign = GrinRPC("foreign", args.url, args.node_dir)
+            tip = foreign.call("get_tip") or {}
+            if height is None:
+                height = int(tip.get("height") or 0)
+            if difficulty is None:
+                difficulty = int(tip.get("total_difficulty") or 0)
+            if genesis is None:
+                if height == 0 and tip.get("last_block_pushed"):
+                    genesis = tip["last_block_pushed"]
+                else:
+                    header = foreign.call("get_header", [0, None, None]) or {}
+                    genesis = header.get("hash")
+        except GrinError as exc:
+            warnings.append(f"node params unavailable ({exc}); using fallbacks")
+    if genesis is None:
+        genesis = MAINNET_GENESIS
+        warnings.append("using built-in mainnet genesis constant")
+    if height is None:
+        height = 0
+    if difficulty is None:
+        difficulty = 0
+    for w in warnings:
+        print(f"warning: {w}", file=sys.stderr)
+    return {"genesis": genesis, "height": height, "difficulty": difficulty}
+
+
+def p2p_probe(addr, args):
+    """Live P2P check of one peer. Returns a dict; never raises for network
+    conditions. tcp ACCEPTED = the port answered (peer is online); handshake
+    and Pong characterise how responsive the node is."""
+    host, port = split_host_port(addr)
+    magic = P2P_MAGIC[args.network]
+    params_base = peer_chain_params(args)
+    out = {"addr": addr, "tcp": None, "handshake": None, "pong": None,
+           "connection": None, "peer_info": {}}
+
+    try:
+        sock = socket.create_connection((host, port), timeout=args.timeout)
+    except ConnectionRefusedError:
+        out.update(tcp="REFUSED",
+                   connection="connection refused: host up, nothing on the P2P port")
+        return out
+    except (socket.timeout, TimeoutError):
+        out.update(tcp="NO_RESPONSE",
+                   connection="no response to connection attempt: host down, "
+                              "firewall DROP, or overloaded")
+        return out
+    except OSError as exc:
+        out.update(tcp="HOST_UNREACHABLE", connection=f"host unreachable ({exc})")
+        return out
+
+    out["tcp"] = "ACCEPTED"
+    sock.settimeout(args.timeout)
+    params = dict(params_base, magic=magic, version=2,
+                  capabilities=P2P_CAP_DEFAULT, user_agent=P2P_USER_AGENT,
+                  nonce=random.getrandbits(64) or 1)
+    shake = None
+    try:
+        try:
+            local, remote = sock.getsockname(), sock.getpeername()
+            hand = dict(params, sender=(local[0], local[1]),
+                        receiver=(remote[0], remote[1]))
+            sock.sendall(p2p_pack_message(magic, T_HAND, p2p_pack_hand(hand)))
+            shake = p2p_read_shake(sock, params)
+            out["handshake"] = "OK"
+            out["peer_info"].update({
+                "user_agent": shake["user_agent"],
+                "capabilities": shake["capabilities"],
+                "total_difficulty": shake["total_difficulty"]})
+            pong, rtt = p2p_exchange_ping(sock, params, args.timeout)
+            out["pong"] = "PONG"
+            out["peer_info"].update({"height": pong["height"],
+                                     "height_delta": pong["height"] - params["height"],
+                                     "rtt_ms": round(rtt * 1000, 1)})
+            out["connection"] = "handshake completed, Pong received: fully responsive Grin node"
+        except socket.timeout:
+            if shake is None:
+                out["handshake"] = "TIMEOUT"
+                out["connection"] = "TCP accepted, Hand sent, but no answer within the timeout"
+            else:
+                out["pong"] = "NO_PONG"
+                out["connection"] = "handshake completed, but no Pong within the timeout"
+        except ProbeStop as exc:
+            if shake is None:
+                out["handshake"] = exc.tag
+            else:
+                out["pong"] = "NO_PONG" if exc.tag == "CLOSED_BY_PEER" else exc.tag
+            out["connection"] = exc.human
+        except (ValueError, OSError) as exc:
+            out["handshake"] = out["handshake"] or "MALFORMED"
+            out["connection"] = f"protocol error after connect ({exc})"
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+    return out
+
+
+##############################################################
+## Peer survey: network-wide report (markdown table, geo, HTML map)
+##############################################################
+## Row classes and where each field comes from -- keep the evidence levels
+## honest:
+##   connected  : live session of OUR node; version/height from
+##                get_connected_peers (authoritative, zero extra traffic)
+##   online     : P2P probe reached the port; version from the handshake
+##                Shake, height from the Pong (live, but a snapshot)
+##   offline    : probe got refused / no answer
+##   unknown    : in the peer DB, not probed (--probe budget exhausted);
+##                user_agent/last_connected are DB memories of the LAST
+##                contact and may be months stale
+
+
+def _md_escape(text):
+    return str(text).replace("|", "\\|")
+
+
+def _short_ua(ua):
+    """'MW/Grin 5.2.1 [node]' -> '5.2.1' style short version string."""
+    if not ua:
+        return ""
+    return str(ua).replace("MW/Grin", "").strip()
+
+
+def ipapi_lookup(ip_addrs, timeout=10.0):
+    """Batch-lookup country/city/lat/lon/isp for public peer IPs via ip-api.com.
+    Returns {ip: geo_dict}. All failures degrade to {} entries silently --
+    the table just omits those columns' values."""
+    out = {}
+    ips = list(dict.fromkeys(ip_addrs))  ## dedupe, keep order
+    for i in range(0, len(ips), IPAPI_BATCH_SIZE):
+        chunk = ips[i:i + IPAPI_BATCH_SIZE]
+        body = json.dumps(chunk).encode()
+        req = urllib.request.Request(IPAPI_BATCH_URL, data=body, method="POST")
+        req.add_header("Content-Type", "application/json")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                for entry in json.load(resp) or []:
+                    ip = entry.get("query")
+                    if entry.get("status") == "success" and ip:
+                        out[ip] = entry
+        except (urllib.error.URLError, OSError, json.JSONDecodeError):
+            continue
+    return out
+
+
+MAP_HTML_TEMPLATE = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Grin peers</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<style>
+ body {{ margin: 0; font-family: sans-serif; }}
+ #map {{ height: 100vh; }}
+ .pop {{ font-size: 12px; line-height: 1.5; }}
+</style>
+</head>
+<body>
+<div id="map"></div>
+<script>
+var peers = {peers_json};
+var map = L.map('map').setView([20, 0], 2);
+L.tileLayer('https://{{s}}.tile.openstreetmap.org/{{z}}/{{x}}/{{y}}.png',
+  {{attribution: '&copy; OpenStreetMap contributors'}}).addTo(map);
+peers.forEach(function (p) {{
+  if (p.lat === null || p.lon === null) return;
+  var color = p.online ? '#2a9d34' : '#c0392b';
+  var icon = L.divIcon({{className: '', html:
+    '<div style="width:12px;height:12px;border-radius:50%;background:' + color +
+    ';border:2px solid #fff;box-shadow:0 0 2px #000;"></div>',
+    iconSize: [12, 12]}});
+  L.marker([p.lat, p.lon], {{icon: icon}}).addTo(map)
+   .bindPopup('<div class="pop"><b>' + p.addr + '</b><br>' + p.status +
+    (p.ua ? '<br>version: ' + p.ua : '') +
+    (p.height ? '<br>height: ' + p.height : '') +
+    (p.country ? '<br>' + p.country : '') + '</div>');
+}});
+</script>
+</body>
+</html>
+"""
+
+
+def _write_map(rows, path):
+    """Write a self-contained Leaflet map (tiles loaded from the network when
+    the file is opened). Green = live, red = offline. Peers without coords
+    (unknown or --geo not used) are omitted from the map."""
+    peers = []
+    for r in rows:
+        if not r.get("lat") or not r.get("lon"):
+            continue
+        peers.append({"addr": r["address"], "lat": r["lat"], "lon": r["lon"],
+                      "status": r["status"], "ua": r.get("version") or "",
+                      "height": r.get("height") or "",
+                      "country": r.get("country") or "",
+                      "online": r["status"] in ("connected", "online")})
+    doc = MAP_HTML_TEMPLATE.format(peers_json=json.dumps(peers))
+    pathlib.Path(path).write_text(doc, encoding="utf-8")
+
+
+def cmd_peerreport(args):
+    """Survey all peers our node knows: connected (live), DB peers (memories),
+    and up to --probe N recently-active DB peers (live P2P handshake)."""
+    owner = _rpc("owner", args)
+    params_base = peer_chain_params(args)
+    our_height = params_base["height"]
+
+    ## 1) Connected peers: authoritative, no probing.
+    rows = []
+    seen = set()
+    conn = owner.call("get_connected_peers") or []
+    for p in conn:
+        addr = str(p.get("addr") or "")
+        if not addr:
+            continue
+        seen.add(addr)
+        rows.append({"address": addr, "status": "connected",
+                     "version": _short_ua(p.get("user_agent")),
+                     "height": p.get("height"),
+                     "source": "live session",
+                     "last_connected": None,
+                     "flags": p.get("direction")})
+
+    ## 2) Peer DB entries: memories of past contacts, capped by --limit,
+    ##    newest last_connected first.
+    db = owner.call("get_peers", [None]) or []
+    db.sort(key=lambda e: int(e.get("last_connected") or 0), reverse=True)
+
+    def ip_of(addr):
+        host = addr.rpartition(":")[0]
+        try:
+            ipaddress.ip_address(host.strip("[]"))
+            return host.strip("[]")
+        except ValueError:
+            return None
+
+    candidates = []
+    for entry in db:
+        addr = str(entry.get("addr") or "")
+        if not addr or addr in seen:
+            continue
+        candidates.append(entry)
+    probe_set = {e.get("addr") for e in candidates[:args.probe]}
+
+    for entry in candidates[:args.limit]:
+        addr = str(entry.get("addr"))
+        flags = entry.get("flags")
+        banned = str(flags).lower() not in ("none", "healthy", "")
+        row = {"address": addr,
+               "version": _short_ua(entry.get("user_agent")),
+               "height": None,
+               "last_connected": iso_utc(entry.get("last_connected")),
+               "flags": ("banned" if banned else ""),
+               "source": "peer db"}
+        if addr in probe_set:
+            probe = p2p_probe(addr, args)
+            if probe["tcp"] == "ACCEPTED":
+                info = probe["peer_info"]
+                row["status"] = "online"
+                row["source"] = "p2p probe"
+                if info.get("user_agent"):
+                    row["version"] = _short_ua(info["user_agent"])
+                if probe["pong"] == "PONG" and info.get("height"):
+                    row["height"] = info["height"]
+                    row["source"] = "p2p probe (pong)"
+                elif probe["connection"]:
+                    row["flags"] = "; ".join(
+                        f for f in (row["flags"], probe["connection"]) if f)
+            else:
+                row["status"] = "offline"
+                row["source"] = "p2p probe"
+                row["flags"] = "; ".join(
+                    f for f in (row["flags"], probe.get("connection")) if f)
+        else:
+            row["status"] = "unknown"
+        rows.append(row)
+
+    ## 3) Optional geography for the map.
+    geo = {}
+    if args.geo:
+        ips = [ip_of(r["address"]) for r in rows]
+        geo = ipapi_lookup([ip for ip in ips if ip])
+        for r in rows:
+            ip = ip_of(r["address"])
+            g = geo.get(ip) or {}
+            r["country"] = g.get("country")
+            r["city"] = g.get("city")
+            r["lat"] = g.get("lat")
+            r["lon"] = g.get("lon")
+    elif args.map:
+        print("note: --map without --geo has no coordinates; "
+              "no markers can be placed.", file=sys.stderr)
+
+    ## 4) Output: markdown table.
+    n_online = sum(1 for r in rows if r["status"] in ("connected", "online"))
+    lines = []
+    lines.append(f"# Grin peer report ({time.strftime('%Y-%m-%d %H:%M UTC')})")
+    lines.append("")
+    lines.append(f"Our node: `{args.url}` at height {our_height}. "
+                 f"{len(rows)} peers listed, {n_online} live.")
+    lines.append("")
+    lines.append("Evidence levels per row: `connected` = live session of our node "
+                 "(authoritative); `online` = P2P probe answered (live snapshot); "
+                 "`offline` = probe refused/no answer; `unknown` = peer-db memory "
+                 "of last contact, not probed.")
+    lines.append("")
+    cols = ["Address", "Status", "Version", "Height", "Last connected",
+            "Flags/Notes"]
+    if args.geo:
+        cols.insert(5, "Location")
+    lines.append("| " + " | ".join(cols) + " |")
+    lines.append("|" + "|".join(["---"] * len(cols)) + "|")
+    for r in rows:
+        height = r.get("height")
+        if height is not None and our_height:
+            height = f"{height} ({int(height) - our_height:+d})"
+        cells = [f"`{_md_escape(r['address'])}`",
+                 r["status"],
+                 _md_escape(r.get("version") or ""),
+                 _md_escape(height if height is not None else ""),
+                 _md_escape(r.get("last_connected") or ""),
+                 _md_escape("; ".join(
+                     f for f in (r.get("flags") or "", r.get("source") or "") if f))]
+        if args.geo:
+            loc = ", ".join(str(x) for x in
+                            (r.get("city"), r.get("country")) if x)
+            cells.insert(5, _md_escape(loc))
+        lines.append("| " + " | ".join(cells) + " |")
+    report = "\n".join(lines) + "\n"
+    print(report)
+
+    if args.map:
+        _write_map(rows, args.map)
+        print(f"map written: {args.map}", file=sys.stderr)
+    return 0
+
+
+##############################################################
+## CLI help texts (example + curl per command)
+##############################################################
+## Rendered as the epilog of each subcommand's --help, and printable with
+## `python grin_wand.py help <command>`. The curl lines hit the same endpoint
+## with the same method/params the CLI sends -- each curl is ONE line, so it
+## survives copy-paste on Windows shells (backslash line continuations do not).
+## Chain-data examples use REAL mainnet values from grin-rfc 0007.
+## No curl example exists for `peer` or `info`: the first speaks the P2P
+## protocol, the second only prints -- neither is an HTTP call.
+
+FOREIGN_SECRET_HINT = "$(cat ~/.grin/main/.foreign_api_secret)"
+OWNER_SECRET_HINT = "$(cat ~/.grin/main/.api_secret)"
+
+
+def _curl(api, method, params):
+    """One-line curl: exactly what the CLI sends, pasted as a single command."""
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
+                      separators=(",", ":"))
+    secret = OWNER_SECRET_HINT if api == "owner" else FOREIGN_SECRET_HINT
+    return (f"curl -u grin:{secret} -H 'Content-Type: application/json' "
+            f"-X POST --data '{body}' {DEFAULT_URL}/v2/{api}")
+
+
+HELP_STATUS = f"""\
+node status: chain, protocol version, connections, sync state (owner API).
+
+example:
+  python grin_wand.py status
+
+curl (one line):
+{_curl('owner', 'get_status', [])}
+"""
+
+HELP_TIP = f"""\
+shows the current chain tip (height, head hash, total difficulty).
+
+example:
+  python grin_wand.py tip
+
+curl (one line):
+{_curl('foreign', 'get_tip', [])}
+"""
+
+HELP_VERSION = f"""\
+shows the node version and block header version.
+
+example:
+  python grin_wand.py version
+
+curl (one line):
+{_curl('foreign', 'get_version', [])}
+"""
+
+HELP_BLOCK = f"""\
+fetches one block by height or 64-char hash. --raw prints the full JSON.
+
+example (real mainnet block from grin-rfc 0007, height 374274):
+  python grin_wand.py block {EXAMPLE_BLOCK_HEIGHT}
+  python grin_wand.py block {EXAMPLE_BLOCK_HASH}
+
+curl (one line):
+{_curl('foreign', 'get_block', [EXAMPLE_BLOCK_HEIGHT, None, None])}
+"""
+
+HELP_BLOCKS = f"""\
+fetches blocks in a height range, capped by --max.
+
+example:
+  python grin_wand.py blocks {EXAMPLE_BLOCK_HEIGHT} {EXAMPLE_OUTPUT_RANGE[0]} --max 2
+
+curl (one line):
+{_curl('foreign', 'get_blocks', [EXAMPLE_BLOCK_HEIGHT, EXAMPLE_OUTPUT_RANGE[0], 2, False])}
+"""
+
+HELP_HEADER = f"""\
+fetches one block header by height or hash (smaller answer than block).
+
+example (real mainnet header hash, block 374336, from grin-rfc 0007):
+  python grin_wand.py header {EXAMPLE_HEADER_HASH}
+
+curl (one line):
+{_curl('foreign', 'get_header', [None, EXAMPLE_HEADER_HASH, None])}
+"""
+
+HELP_KERNEL = f"""\
+locates a kernel by its 66-char excess commitment.
+
+example (a real mainnet coinbase kernel, included at height 374557,
+from grin-rfc 0007):
+  python grin_wand.py kernel {EXAMPLE_KERNEL_EXCESS}
+
+curl (one line):
+{_curl('foreign', 'get_kernel', [EXAMPLE_KERNEL_EXCESS, None, None])}
+"""
+
+HELP_OUTPUTS = f"""\
+lists outputs created in a height range.
+
+example (real mainnet heights containing the commits 09bab2bd.../08ecd94a...,
+from grin-rfc 0007):
+  python grin_wand.py outputs {EXAMPLE_OUTPUT_RANGE[0]} {EXAMPLE_OUTPUT_RANGE[1]}
+
+curl (one line):
+{_curl('foreign', 'get_outputs', [None, EXAMPLE_OUTPUT_RANGE[0], EXAMPLE_OUTPUT_RANGE[1], False, False])}
+"""
+
+HELP_PMMR = f"""\
+PMMR indices for a block height range (maps heights to output/kernel MMR positions).
+
+example:
+  python grin_wand.py pmmr {EXAMPLE_BLOCK_HEIGHT} {EXAMPLE_OUTPUT_RANGE[0]}
+
+curl (one line):
+{_curl('foreign', 'get_pmmr_indices', [EXAMPLE_BLOCK_HEIGHT, EXAMPLE_OUTPUT_RANGE[0]])}
+"""
+
+HELP_UTXO = f"""\
+walks the whole unspent output set via PMMR paging. --sum totals the values
+(a full mainnet walk takes a while; that is expected).
+
+example:
+  python grin_wand.py utxo --sum --page 1000
+
+curl (one line):
+{_curl('foreign', 'get_unspent_outputs', [0, None, 1000, False])}
+"""
+
+HELP_MEMPOOL = f"""\
+pool sizes (txpool, stempool) plus the unconfirmed transactions.
+
+example:
+  python grin_wand.py mempool
+
+curl (one line each):
+{_curl('foreign', 'get_pool_size', [])}
+{_curl('foreign', 'get_stempool_size', [])}
+{_curl('foreign', 'get_unconfirmed_transactions', [])}
+"""
+
+HELP_PUSH_TX = f"""\
+broadcasts a transaction read from a JSON file. Default follows Dandelion
+(stem phase); --fluff broadcasts directly.
+
+example:
+  python grin_wand.py push-tx tx.json
+
+curl (one line; tx object abbreviated here -- send the full one):
+{_curl('foreign', 'push_transaction', [{'<full tx object>': 'see file'}, False])}
+"""
+
+HELP_DIFFICULTY = f"""\
+shows the network difficulty: the accumulated total difficulty at the tip,
+plus the per-block difficulty of the last --blocks headers with the trend
+(rising / steady / falling). Grin recalculates difficulty every block, so
+single values wiggle -- the average and the trend are the informative part.
+Each block shown costs one header call, so keep --blocks reasonable.
+
+example:
+  python grin_wand.py difficulty
+  python grin_wand.py difficulty --blocks 120
+
+curl (one line each):
+{_curl('foreign', 'get_tip', [])}
+{_curl('foreign', 'get_header', [4172847, None, None])}
+"""
+
+HELP_PEERS = f"""\
+lists peers currently connected to this node plus the peer database (owner API).
+
+example:
+  python grin_wand.py peers
+
+curl (one line each):
+{_curl('owner', 'get_connected_peers', [])}
+{_curl('owner', 'get_peers', [None])}
+"""
+
+HELP_PEER = """\
+checks whether a single Grin peer is online. Combines the node's own view
+(current session, peer database) with a live P2P probe: TCP connect, then the
+binary Grin handshake (Hand -> Shake -> Ping -> Pong). Port defaults to 3414
+(mainnet). Verdict ONLINE means the peer answered on its P2P port; the
+handshake/Pong lines say how healthy it is. There is deliberately no curl
+example: this is not an HTTP call.
+
+example:
+  python grin_wand.py peer 70.50.33.130:3414
+  python grin_wand.py peer 70.50.33.130:3414 --no-probe
+"""
+
+HELP_PEERREPORT = f"""\
+network-wide peer report as a markdown table: address, online status, node
+version, height, last-contact time, plus optional geolocation. Connected
+peers come from get_connected_peers (authoritative); database peers are
+listed from stored data (user_agent/last_connected are memories of the last
+contact); only the --probe N most recently active db peers get a live P2P
+handshake (raising --probe sends more handshakes and risks peer bans).
+--geo resolves country/city/coords via ip-api.com (peer IPs are sent to that
+third party: opt-in for a reason). --map FILE writes an HTML Leaflet map of
+the results (like world.grin.money; open it in a browser, needs --geo for
+markers). Saves nicely to a file with shell redirection.
+
+example:
+  python grin_wand.py peerreport --probe 10
+  python grin_wand.py peerreport --probe 20 --geo --map peers.html --limit 100
+
+curl (one line each; the underlying owner-API reads):
+{_curl('owner', 'get_connected_peers', [])}
+{_curl('owner', 'get_peers', [None])}
+"""
+
+HELP_VALIDATE = f"""\
+validates chain state from the local DB; long-running on a full node (owner API).
+--assume-valid skips range proof/kernel signature verification.
+
+example:
+  python grin_wand.py validate --assume-valid
+
+curl (one line):
+{_curl('owner', 'validate_chain', [True])}
+"""
+
+HELP_COMPACT = f"""\
+compacts the chain (prunes historical block bodies). Owner API.
+
+example:
+  python grin_wand.py compact
+
+curl (one line):
+{_curl('owner', 'compact_chain', [])}
+"""
+
+HELP_BAN = f"""\
+bans a peer address in this node's peer database. Owner API.
+
+example:
+  python grin_wand.py ban 70.50.33.130:3414
+
+curl (one line):
+{_curl('owner', 'ban_peer', ['70.50.33.130:3414'])}
+"""
+
+HELP_UNBAN = f"""\
+lifts a ban for a peer address. Owner API.
+
+example:
+  python grin_wand.py unban 70.50.33.130:3414
+
+curl (one line):
+{_curl('owner', 'unban_peer', ['70.50.33.130:3414'])}
+"""
+
+HELP_RAW = f"""\
+sends any JSON-RPC method with a JSON params array, straight through.
+Use --api owner for owner-side methods.
+
+example:
+  python grin_wand.py raw get_kernel '["{EXAMPLE_KERNEL_EXCESS}", null, null]'
+  python grin_wand.py raw get_connected_peers --api owner
+
+curl (one line; substitute your method/params):
+{_curl('foreign', 'get_kernel', [EXAMPLE_KERNEL_EXCESS, None, None])}
+"""
+
+HELP_PRICE = """\
+shows the current grin price in BTC and USD, including the 24-hour change
+in percent. Reads CoinGecko's public simple/price endpoint: no node, no API
+key, no third-party library -- one plain HTTPS GET. Free-tier rate limits
+apply, so don't poll this in a loop. Small prices are printed in plain
+decimal form (0.000000244745), never scientific notation.
+
+example:
+  python grin_wand.py price
+
+curl (one line):
+  curl 'https://api.coingecko.com/api/v3/simple/price?ids=grin&vs_currencies=btc,usd&include_24hr_change=true'
+"""
+
+HELP_SUMMARY = f"""\
+shows curated network stats from world.grin.money's public summary endpoint:
+tip height, hashrate (GPS), difficulty, total kernels/outputs, mempool size
+and UTXO count. No node needed; one plain HTTPS GET. The site's own 'updated'
+timestamp is omitted on purpose: you know when you ran the command.
+
+If a local node is reachable, the output also compares its tip height with
+the network tip -- an instant sync-lag check. That line is skipped silently
+when no node answers. If the site ever changes its response schema, the
+command falls back to a generic dump of the raw JSON instead of guessing.
+
+example:
+  python grin_wand.py summary
+
+curl (one line):
+  curl '{SUMMARY_URL}'
+"""
+
+HELP_REORG = f"""\
+watches the chain tip for reorgs, using a small state file. Two modes:
+
+LIVE MONITOR (runs until killed):
+  python grin_wand.py reorg --watch
+  python grin_wand.py reorg --watch 30       # poll every 30 s instead of 60 s
+
+  Repolls the tip at the given interval and repaints the whole terminal on
+  every poll: connection header, tip status of the latest cycle, a CHAIN
+  RIBBON that grows one glyph per new block (1 = block on the main chain,
+  2/3/... = orphaned side chains drawn at the heights where they lived),
+  the event list, one digit fork diagram per event (each glyph is one block,
+  joined at the fork point '^') and a bar chart of all depths on record
+  (one '#' per replaced block, newest first, depth number always printed so
+  a capped bar cannot misrepresent magnitude). The screen refreshes the
+  moment new data arrives (or the node drops -- an error line is shown and
+  polling continues). Stop with Ctrl+C.
+
+ONE-SHOT MODE (cron-friendly; one cycle, then exit):
+  python grin_wand.py reorg
+  python grin_wand.py reorg --file grin_reorgs.json --show 10
+  python grin_wand.py reorg --reset          # forget history, start fresh
+  python grin_wand.py reorg --no-graph       # numbers only, no ASCII graph
+
+Detection (both modes): fetch the tip; if it builds directly on the last
+stored head, all is well; if the height merely jumped ahead (offline between
+polls), the stored height's header is checked -- same hash = no reorg, just
+missed blocks; if the stored head is really gone from the chain (reorg!),
+headers are walked back until a stored tip hash reappears -- that is the fork
+point, and (stored height - fork height) is the reorg depth. Events persist
+in the state file and survive restarts.
+
+Limits: only reorgs that changed the tip between two polls are visible
+(two reorgs inside one interval collapse to the final state); the walk-back
+searches at most 1440 blocks (a day); header fetches happen only when a
+reorg is suspected. Set a smaller --interval on your cron, not here: this
+command runs once per invocation in one-shot mode.
+
+curl (one line each; the underlying reads):
+{_curl('foreign', 'get_tip', [])}
+{_curl('foreign', 'get_header', ['<height>', None, None])}
+"""
+
+HELP_INFO = """\
+prints ASCII art of the Grin cat with the project motto and links.
+Purely decorative; needs no node and no connection. No curl example
+exists: this is not an HTTP call.
+
+example:
+  python grin_wand.py info
+"""
+
+HELP_HELP = """\
+prints the grouped command overview (the three sections: GRIN NODE OWNER
+API, GRIN NODE FOREIGN API, EXTRA FUNCTIONALITY) -- or, when a command name
+is given, the full manual page of that command, identical to
+'<command> --help'.
+
+example:
+  python grin_wand.py help
+  python grin_wand.py help difficulty
+"""
+
+
+##############################################################
+## CLI commands (node API)
+##############################################################
+## Namespace policy matches the previous version: owner-API commands construct
+## their own GrinRPC("owner", ...) implicitly. No --api flag except on `raw`.
+
+
+def _rpc(api, args):
+    return GrinRPC(api, args.url, args.node_dir)
+
+
+def cmd_status(args):
+    st = _rpc("owner", args).call("get_status") or {}
+    tip = st.get("tip") or {}
+    print(f"chain            : {st.get('chain')}")
+    print(f"node             : {st.get('user_agent')} (protocol {st.get('protocol_version')})")
+    print(f"connections      : {st.get('connections')}")
+    print(f"sync_status      : {st.get('sync_status')}")
+    print(f"sync_info        : {st.get('sync_info')}")
+    print(f"tip height       : {tip.get('height')}")
+    print(f"tip hash         : {tip.get('last_block_pushed')}")
+    print(f"previous block   : {tip.get('prev_block_to_last')}")
+    print(f"total difficulty : {tip.get('total_difficulty')}")
+
+
+def cmd_tip(args):
+    print(json.dumps(_rpc("foreign", args).call("get_tip"), indent=2, sort_keys=True))
+
+
+def cmd_version(args):
+    v = _rpc("foreign", args).call("get_version") or {}
+    print(f"node_version        : {v.get('node_version')}")
+    print(f"block_header_version: {v.get('block_header_version')}")
+
+
+def cmd_block(args):
+    block = _rpc("foreign", args).call("get_block", block_ref_to_params(args.ref))
+    if args.raw:
+        print(json.dumps(block, indent=2, sort_keys=True))
+        return
+    header = block.get("header") or {}
+    print(f"height           : {header.get('height')}")
+    print(f"hash             : {header.get('hash')}")
+    print(f"timestamp        : {header.get('timestamp')}")
+    print(f"previous         : {header.get('previous')}")
+    print(f"difficulty       : {header.get('difficulty')}")
+    print(f"total_difficulty : {header.get('total_difficulty')}")
+    print(f"edge_bits        : {header.get('edge_bits')}")
+    print(f"inputs/outputs/kernels : "
+          f"{len(block.get('inputs') or [])}/{len(block.get('outputs') or [])}/{len(block.get('kernels') or [])}")
+
+
+def cmd_header(args):
+    h = _rpc("foreign", args).call("get_header", block_ref_to_params(args.ref)) or {}
+    print(f"height           : {h.get('height')}")
+    print(f"hash             : {h.get('hash')}")
+    print(f"timestamp        : {h.get('timestamp')}")
+    print(f"previous         : {h.get('previous')}")
+    print(f"total_difficulty : {h.get('total_difficulty')}")
+    print(f"edge_bits        : {h.get('edge_bits')}")
+    print(f"version          : {h.get('version')}")
+
+
+def cmd_blocks(args):
+    listing = _rpc("foreign", args).call("get_blocks",
+                                         [args.start, args.end, args.max, args.proof])
+    blocks = listing.get("blocks", []) if isinstance(listing, dict) else listing
+    for b in blocks:
+        h = b.get("header") or b
+        print(f"{h.get('height')}\t{h.get('timestamp')}\t{h.get('previous')}")
+    last = listing.get("last_retrieved_height") if isinstance(listing, dict) else "n/a"
+    print(f"-- {len(blocks)} block(s); last_retrieved_height: {last}")
+
+
+def cmd_kernel(args):
+    loc = _rpc("foreign", args).call("get_kernel", [args.excess, None, None]) or {}
+    tk = loc.get("tx_kernel") or {}
+    print(f"height      : {loc.get('height')}")
+    print(f"mmr_index   : {loc.get('mmr_index')}")
+    print(f"features    : {tk.get('features')}")
+    print(f"fee         : {tk.get('fee')} nanogrin")
+    print(f"lock_height : {tk.get('lock_height')}")
+    print(f"excess      : {tk.get('excess')}")
+    print(f"excess_sig  : {tk.get('excess_sig')}")
+
+
+def cmd_outputs(args):
+    outs = _rpc("foreign", args).call(
+        "get_outputs", [None, args.start, args.end, args.proof, args.merkle]) or []
+    for o in outs:
+        print(f"{o.get('block_height')}\t{o.get('mmr_index')}\t"
+              f"{o.get('output_type')}\t{o.get('commit')}")
+    print(f"-- {len(outs)} output(s)")
+
+
+def cmd_pmmr(args):
+    res = _rpc("foreign", args).call("get_pmmr_indices", [args.start, args.end]) or {}
+    print(f"highest_index        : {res.get('highest_index')}")
+    print(f"last_retrieved_index : {res.get('last_retrieved_index')}")
+    print(f"outputs              : {len(res.get('outputs') or [])}")
+
+
+def cmd_utxo(args):
+    count = 0
+    total = 0
+    for o in iter_unspent_outputs(_rpc("foreign", args),
+                                  page=args.page, include_proof=args.proof):
+        count += 1
+        total += int(o.get("value") or 0)  ## u64 may arrive as a decimal string
+        if count <= 5 or args.limit:
+            print(f"{o.get('height')}\t{o.get('mmr_index')}\t{o.get('value')}\t{o.get('commit')}")
+        if count % 10000 == 0:
+            print(f"  ... {count} outputs scanned", file=sys.stderr)
+        if args.limit and count >= args.limit:
+            break
+    print(f"-- outputs: {count}")
+    if args.sum:
+        ## Grin amounts are nanogrins: 1 grin = 10^9 nanogrins.
+        print(f"-- value  : {total} nanogrin = {total / 1e9:.9f} GRIN")
+
+
+def cmd_mempool(args):
+    rpc = _rpc("foreign", args)
+    print(f"txpool size   : {rpc.call('get_pool_size')}")
+    print(f"stempool size : {rpc.call('get_stempool_size')}")
+    txs = rpc.call("get_unconfirmed_transactions") or []
+    print(f"unconfirmed   : {len(txs)}")
+    for t in txs[:5]:
+        print("  " + json.dumps(t, sort_keys=True)[:200])
+
+
+def cmd_push_tx(args):
+    with open(args.file) as fh:
+        tx = json.load(fh)
+    _rpc("foreign", args).call("push_transaction", [tx, args.fluff])
+    print(f"pushed (fluff={args.fluff})")
+
+
+def cmd_difficulty(args):
+    """Network difficulty: total accumulated difficulty at the tip plus the
+    per-block difficulty of recent headers. Educational note: Grin
+    recalculates difficulty every block (a dampened moving-average design),
+    so single-block values wiggle -- the average and the trend are the
+    signal, not any one number."""
+    foreign = _rpc("foreign", args)
+    tip = foreign.call("get_tip") or {}
+    height = int(tip.get("height") or 0)
+    total = int(tip.get("total_difficulty") or 0)
+    print(f"tip height       : {height}")
+    print(f"total difficulty : {total:,}  (accumulated over the whole chain)")
+
+    if height <= 0:
+        return
+    n = max(1, min(args.blocks, height))
+    rows = []
+    for h in range(height, height - n, -1):
+        hdr = foreign.call("get_header", [h, None, None]) or {}
+        try:
+            rows.append((h, int(hdr.get("difficulty") or 0)))
+        except (TypeError, ValueError):
+            rows.append((h, 0))
+        if not hdr.get("hash"):
+            break
+    if not rows:
+        return
+    vals = [v for _, v in rows]
+    avg = sum(vals) / len(vals)
+    half = max(1, len(vals) // 2)
+    newer = sum(vals[:half]) / half
+    older = sum(vals[half:]) / max(1, len(vals) - half) if len(vals) > half else newer
+    if newer > older * 1.01:
+        trend = "rising"
+    elif newer < older * 0.99:
+        trend = "falling"
+    else:
+        trend = "steady"
+    for h, v in rows:
+        print(f"  block {h:<9} difficulty {v:>12,}")
+    print(f"-- last {len(rows)} block(s): avg {avg:,.0f}, "
+          f"min {min(vals):,}, max {max(vals):,} -- trend: {trend}")
+
+
+def cmd_peers(args):
+    owner = _rpc("owner", args)
+    conn = owner.call("get_connected_peers") or []
+    print(f"connected ({len(conn)}):")
+    for p in conn:
+        print(f"  {str(p.get('addr')):<22} {str(p.get('direction')):<9} "
+              f"height={p.get('height')} {p.get('user_agent')}")
+    peers = owner.call("get_peers", [None]) or []
+    print(f"known ({len(peers)}):")
+    for p in peers:
+        print(f"  {str(p.get('addr')):<22} flags={p.get('flags')} "
+              f"last_connected={p.get('last_connected')} {p.get('user_agent')}")
+
+
+def cmd_validate(args):
+    owner = _rpc("owner", args)
+    owner.call("validate_chain", [args.assume_valid])
+    print(f"validate_chain: ok (assume_valid={args.assume_valid})")
+
+
+def cmd_compact(args):
+    _rpc("owner", args).call("compact_chain")
+    print("compact_chain: ok")
+
+
+def cmd_ban(args):
+    _rpc("owner", args).call("ban_peer", [args.addr])
+    print(f"banned {args.addr}")
+
+
+def cmd_unban(args):
+    _rpc("owner", args).call("unban_peer", [args.addr])
+    print(f"unbanned {args.addr}")
+
+
+def cmd_raw(args):
+    params = json.loads(args.params)
+    if not isinstance(params, list):
+        raise SystemExit("params must be a JSON array, e.g. '[\"09c8...\", null, null]'")
+    print(json.dumps(_rpc(args.api, args).call(args.method, params),
+                     indent=2, sort_keys=True))
+
+
+##############################################################
+## CLI command: peer check (single peer)
+##############################################################
+
+def cmd_peer(args):
+    """Is one specific peer online? Three signals, as in the previous version,
+    plus the live P2P handshake when the TCP connect succeeds:
+      1. get_connected_peers -> one of OUR current sessions (strongest)
+      2. get_peers [addr]    -> what our node's peer db remembers
+      3. P2P probe           -> the peer answers on its P2P port right now"""
+    owner = _rpc("owner", args)
+    r = {"addr": args.addr, "connected": False, "known": None}
+
+    try:
+        for p in owner.call("get_connected_peers") or []:
+            if p.get("addr") == args.addr:
+                r["connected"] = True
+                r["known"] = p
+                break
+        if r["known"] is None:
+            try:
+                known = owner.call("get_peers", [args.addr]) or []
+            except GrinError:
+                known = []
+            if known:
+                r["known"] = known[0]
+    except GrinError as exc:
+        print(f"note: node view unavailable ({exc})", file=sys.stderr)
+
+    print(f"peer            : {r['addr']}")
+    state = "connected" if r["connected"] else "not connected"
+    print(f"our session     : {state}")
+    known = r["known"]
+    if known:
+        print(f"known peer      : flags={known.get('flags')} "
+              f"last_connected={known.get('last_connected')} "
+              f"last_banned={known.get('last_banned')} "
+              f"ban_reason={known.get('ban_reason')} "
+              f"{known.get('user_agent')}")
+    else:
+        print("known peer      : not in this node's peer database")
+
+    ## Live probe: ONLINE semantics as agreed = the port answered (TCP accepted).
+    ## The handshake and Pong lines below characterise responsiveness.
+    probe = p2p_probe(args.addr, args)
+    online = r["connected"] or probe.get("tcp") == "ACCEPTED"
+    print(f"tcp probe       : {probe.get('tcp') or 'n/a'}"
+          + ("  <-- PEER IS ONLINE" if online else "  <-- PEER OFFLINE"))
+    print(f"handshake       : {probe.get('handshake') or 'not attempted'}")
+    if probe.get("connection"):
+        print(f"detail          : {probe['connection']}")
+    info = probe.get("peer_info") or {}
+    if "user_agent" in info:
+        print(f"peer says       : user_agent={info['user_agent']!r} "
+              f"caps=0x{info['capabilities']:x}")
+    if "height" in info:
+        print(f"peer height     : {info['height']}  ({info['height_delta']:+d} vs our tip)")
+        print(f"peer difficulty : {info['total_difficulty']}")
+        print(f"round trip      : {info['rtt_ms']} ms")
+    verdict = "ONLINE" if online else "OFFLINE/UNREACHABLE"
+    print(f"verdict         : {verdict}")
+    return 0 if online else 1
+
+
+##############################################################
+## CLI command: price (CoinGecko)
+##############################################################
+
+def _fmt_price(price):
+    """Plain decimal form, never scientific notation:
+      2.44745e-07 -> '0.000000244745'   (fixed point, trailing zeros cut)
+      1.23        -> '1.2300'           (4 decimals, thousands separated)"""
+    if price >= 1:
+        return f"{price:,.4f}"
+    s = f"{price:.12f}".rstrip("0")
+    return s if s.endswith(".") is False and s != "0." else s + "0"
+
+
+def cmd_price(args):
+    """Current grin price in BTC and USD via CoinGecko's public endpoint.
+    Deliberately stdlib-only: the pycoingecko package is a thin wrapper
+    around this very GET, and pulling in a pip dependency for one request
+    would undermine the zero-install property of this tool."""
+    req = urllib.request.Request(COINGECKO_PRICE_URL,
+                                 headers={"Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.load(resp)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 429:
+            raise GrinError("CoinGecko rate limit hit (HTTP 429): slow down "
+                            "and retry later") from None
+        raise GrinError(f"CoinGecko HTTP {exc.code} {exc.reason}") from None
+    except urllib.error.URLError as exc:
+        raise GrinError(f"cannot reach api.coingecko.com: {exc.reason}") from None
+
+    grin = (data or {}).get("grin")
+    if not grin:
+        raise GrinError(f"no 'grin' entry in CoinGecko answer "
+                        f"(coin delisted or id changed?): {data}")
+    print(f"grin price (CoinGecko, {time.strftime('%Y-%m-%d %H:%M UTC')}):")
+    for cur in ("btc", "usd"):
+        price = grin.get(cur)
+        if price is None:
+            print(f"  {cur:<5}: no data")
+            continue
+        change = grin.get(f"{cur}_24h_change")
+        if change is None:
+            tail = ""
+        else:
+            sign = "+" if change >= 0 else ""
+            tail = f"  (24h {sign}{change:.1f}%)"
+        print(f"  {cur:<5}: {_fmt_price(price)}{tail}")
+
+
+##############################################################
+## CLI command: summary (world.grin.money)
+##############################################################
+
+def _print_summary_tree(obj, indent=0):
+    """Generic, schema-agnostic fallback renderer used only when the endpoint
+    no longer matches the expected schema."""
+    pad = "  " * indent
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if isinstance(v, (dict, list)):
+                print(f"{pad}{k}:")
+                _print_summary_tree(v, indent + 1)
+            else:
+                print(f"{pad}{str(k):<28} {v}")
+    elif isinstance(obj, list):
+        for item in obj:
+            if isinstance(item, (dict, list)):
+                print(f"{pad}-")
+                _print_summary_tree(item, indent + 1)
+            else:
+                print(f"{pad}- {item}")
+    else:
+        print(f"{pad}{obj}")
+
+
+def cmd_summary(args):
+    """Curated network summary from world.grin.money. Sends a distinct
+    User-Agent: some public endpoints 403 the bare 'Python-urllib' one."""
+    req = urllib.request.Request(
+        SUMMARY_URL, headers={"Accept": "application/json",
+                              "User-Agent": "grin_wand.py (Grin node CLI)"})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.load(resp)
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode(errors="replace")[:200]
+        raise GrinError(f"HTTP {exc.code} {exc.reason} from {SUMMARY_URL}: {body}") from None
+    except (urllib.error.URLError, OSError, json.JSONDecodeError) as exc:
+        raise GrinError(f"cannot fetch {SUMMARY_URL}: {exc}") from None
+
+    if not isinstance(data, dict) or "tip_height" not in data:
+        print("note: unexpected summary schema; showing the raw JSON",
+              file=sys.stderr)
+        _print_summary_tree(data)
+        return 0
+
+    def val(key, conv):
+        ## Numbers may arrive as ints, floats or strings; tolerate all three.
+        try:
+            return conv(data[key])
+        except (KeyError, TypeError, ValueError):
+            return None
+
+    height = val("tip_height", int)
+    hashrate = val("current_hashrate", float)
+    difficulty = val("current_difficulty", float)
+    kernels = val("current_kernels", int)
+    outputs = val("current_outputs", int)
+    mempool = val("current_mempool", int)
+    utxo = val("current_utxo", int)
+
+    print(f"grin network summary (world.grin.money, "
+          f"{time.strftime('%Y-%m-%d %H:%M UTC')}):")
+    if height is not None:
+        print(f"  tip height    : {height}")
+    if hashrate is not None:
+        print(f"  hashrate      : {hashrate:.2f} GPS")
+    if difficulty is not None:
+        print(f"  difficulty    : {difficulty:,.0f}")
+    if kernels is not None:
+        print(f"  kernels       : {kernels:,}")
+    if outputs is not None:
+        print(f"  outputs       : {outputs:,}")
+    if mempool is not None:
+        print(f"  mempool txs   : {mempool}")
+    if utxo is not None:
+        print(f"  utxo set      : {utxo:,}")
+
+    ## Bonus: sync-lag check against the local node. Silent on any failure --
+    ## this command must work with no node around.
+    if height is not None:
+        try:
+            tip = _rpc("foreign", args).call("get_tip") or {}
+            ours = int(tip.get("height") or 0)
+            if ours:
+                print(f"  our node tip  : {ours} ({ours - height:+d} vs network)")
+        except GrinError:
+            pass
+    return 0
+
+
+##############################################################
+## CLI command: reorg monitor
+##############################################################
+## No node RPC exposes reorgs, but they are observable from outside: a tip
+## that stops building on the previously observed head, with the old head
+## hash missing from the chain, is a reorg. The state file records observed
+## tips (bounded), detected events, and a chain ribbon: one glyph per block
+## height over a sliding window. Every cycle extends the ribbon with the new
+## main-chain blocks ('1'), so the live monitor's drawing grows with the
+## chain even when nothing dramatic happens; a detected reorg relabels the
+## replaced heights with a side-chain glyph ('2', '3', ...) and the new
+## chain's blocks overwrite those heights back to '1'. Two run modes share
+## one detection cycle: --watch loops live until Ctrl+C and repaints the
+## terminal dashboard after every poll; without --watch the command runs one
+## cycle and exits (cron-friendly). Graph rendering borrows termgraph's
+## character-bar technique without the dependency.
+
+
+def _load_reorg_state(path, reset):
+    """Load tips/events/ribbon from the state file, tolerating corruption and
+    older formats (which lack the ribbon -- defaults fill it in).
+    Returns the mutable state dict."""
+    state = {"tips": [], "events": [], "ribbon": [], "next_branch": 2}
+    if path.is_file() and not reset:
+        try:
+            loaded = json.loads(path.read_text())
+            if isinstance(loaded, dict):
+                state.update(loaded)
+        except json.JSONDecodeError:
+            print(f"warning: unreadable state file {path}; starting fresh",
+                  file=sys.stderr)
+    state["tips"] = [t for t in (state.get("tips") or []) if t.get("hash")]
+    state["events"] = list(state.get("events") or [])
+    state["ribbon"] = [e for e in (state.get("ribbon") or [])
+                       if isinstance(e, dict) and "height" in e]
+    state.setdefault("next_branch", 2)
+    return state
+
+
+def _save_reorg_state(path, state):
+    try:
+        path.write_text(json.dumps(state, indent=1))
+    except OSError as exc:
+        print(f"warning: could not write state file {path}: {exc}", file=sys.stderr)
+
+
+def _ribbon_extend(state, start, end, mark):
+    """Record heights start..end (inclusive) with a glyph in the ribbon.
+    '1' = main chain, other marks = orphaned side chains. Heights are
+    contiguous because every cycle fills every height it can account for;
+    older entries are trimmed once the buffer exceeds REORG_RIBBON_KEEP."""
+    rb = state["ribbon"]
+    marks = {int(e["height"]): e["mark"] for e in rb}
+    for h in range(max(0, start), end + 1):
+        marks[h] = mark
+    kept = sorted(marks)[-REORG_RIBBON_KEEP:]
+    rb[:] = [{"height": h, "mark": marks[h]} for h in kept]
+
+
+def _reorg_cycle(args, foreign, state):
+    """ONE detection cycle. Mutates state (tips/events/ribbon) in place and
+    returns the human-readable status lines for this cycle (nothing printed
+    here, so both one-shot and live modes can render as they please)."""
+    tip = foreign.call("get_tip") or {}
+    height = int(tip.get("height") or 0)
+    head = str(tip.get("last_block_pushed") or "")
+    prev = str(tip.get("prev_block_to_last") or "")
+    now = int(time.time())
+    if not head:
+        raise GrinError("get_tip returned no head hash")
+
+    lines = []
+    tips = state["tips"]
+    events = state["events"]
+
+    def add_tip():
+        tips.append({"ts": now, "height": height, "hash": head})
+        del tips[:-REORG_KEEP_TIPS]
+
+    if not tips:
+        add_tip()
+        _ribbon_extend(state, height, height, "1")
+        lines.append(f"baseline stored: height {height} head {head[:16]}...")
+        return lines
+
+    last = tips[-1]
+    h0, x0 = int(last["height"]), str(last["hash"]).lower()
+    if head.lower() == x0:
+        lines.append(f"no change: height {height}, head {head[:16]}...")
+    elif h0 <= height and prev.lower() == x0:
+        add_tip()
+        _ribbon_extend(state, h0 + 1, height, "1")
+        lines.append(f"advanced: height {height} (+{height - h0}), "
+                     f"builds on the last observed head")
+    else:
+        ## Suspicious: either the stored head is gone (reorg) or we just
+        ## skipped blocks between polls. Disambiguate via the header at
+        ## the stored height -- but only if our stored height still
+        ## exists on the chain.
+        stored_by_height = {int(t["height"]): str(t["hash"]).lower() for t in tips}
+        reorg = h0 > height      ## height went backwards: definite reorg
+        if not reorg:
+            hdr = foreign.call("get_header", [h0, None, None]) or {}
+            if str(hdr.get("hash") or "").lower() != x0:
+                reorg = True
+        if not reorg:
+            add_tip()
+            _ribbon_extend(state, h0 + 1, height, "1")
+            lines.append(f"advanced: height {height} (+{height - h0} since last poll)")
+        else:
+            ## Walk back from the stored height until a stored tip hash
+            ## reappears on the current chain: that height is the fork.
+            fork = None
+            floor = max(0, h0 - REORG_MAX_DEPTH)
+            for f in range(h0 - 1, floor - 1, -1):
+                if f not in stored_by_height:
+                    continue
+                hdr = foreign.call("get_header", [f, None, None]) or {}
+                if str(hdr.get("hash") or "").lower() == stored_by_height[f]:
+                    fork = f
+                    break
+            depth = (h0 - fork) if fork is not None else None
+            events.append({
+                "detected": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(now)),
+                "old_height": h0, "old_hash": x0,
+                "new_height": height, "new_head": head,
+                "fork_height": fork, "depth": depth})
+            del events[:-100]
+            add_tip()
+            ## Ribbon: the replaced heights become a numbered side chain...
+            if fork is not None:
+                branch = int(state.get("next_branch", 2))
+                state["next_branch"] = branch + 1
+                side_mark = _BRANCH_MARKS[(branch - 2) % len(_BRANCH_MARKS)]
+                _ribbon_extend(state, fork + 1, h0, side_mark)
+                ## ...and the new chain's blocks overwrite them back to '1'.
+                _ribbon_extend(state, fork + 1, height, "1")
+            else:
+                ## Fork deeper than the search window: heights above the old
+                ## tip are definitely on the new main chain regardless.
+                _ribbon_extend(state, h0 + 1, height, "1")
+            if depth is None:
+                lines.append(f"REORG detected: stored head {x0[:16]}... not in "
+                             f"chain; fork point deeper than {REORG_MAX_DEPTH} "
+                             f"blocks or no overlap with observed tips")
+            else:
+                lines.append(f"REORG detected: depth {depth} "
+                             f"(fork at height {fork}); "
+                             f"blocks {fork + 1}..{h0} were replaced")
+    return lines
+
+
+def _print_reorg_ribbon(state, window=REORG_RIBBON_WINDOW):
+    """Live chain drawing: one glyph per block across a sliding window,
+    oldest on the left. Updates on every poll in --watch mode, so the
+    main chain visibly grows (a new '1' roughly every minute on mainnet)
+    and orphaned side chains hang below at the heights where they lived."""
+    rb = state.get("ribbon") or []
+    if not rb:
+        return
+    entries = rb[-window:]
+    marks = {int(e["height"]): str(e["mark"])[:1] for e in entries}
+    lo, hi = min(marks), max(marks)
+    cols = range(lo, hi + 1)
+    branches = []
+    for h in cols:
+        m = marks.get(h)
+        if m and m != "1" and m not in branches:
+            branches.append(m)
+    print(f"\n  chain ribbon (heights {lo}..{hi}, oldest -> newest, "
+          "1 glyph = 1 block):")
+    print("  main   : " + "".join(marks.get(h, ".") for h in cols))
+    for b in branches:
+        print(f"  side {b}  : "
+              + "".join((m if m == b else " ") for m in
+                        (marks.get(h) for h in cols)))
+    print("  (1 = main chain, 2/3/... = orphaned side chains, . = not observed)")
+
+
+def _print_reorg_anatomy(ev):
+    """Digit diagram of one reorg event: every glyph is one block, the digit
+    names the branch it belonged to -- 1 = surviving chain, 2 = orphaned
+    (replaced) blocks -- joined at the fork point '^'. ASCII only, so it
+    renders identically in consoles, over SSH, and in redirected log files."""
+    fork, old_h, new_h = ev.get("fork_height"), ev.get("old_height"), ev.get("new_height")
+    if fork is None or old_h is None or new_h is None:
+        ## Fork point beyond the search window: shape unknown, numbers only.
+        print("  (fork diagram skipped: fork point beyond the search window)")
+        return
+    depth = ev.get("depth")
+    depth_s = str(depth) if depth is not None else "unknown"
+    lead = min(REORG_GRAPH_LEAD, int(fork))  ## context blocks before the fork
+    main_full = max(0, int(new_h) - int(fork))   ## surviving blocks after fork
+    orph_full = max(0, int(old_h) - int(fork))   ## orphaned blocks
+    main_n = min(REORG_GRAPH_CAP, main_full)
+    orph_n = min(REORG_GRAPH_CAP, orph_full)
+
+    print(f"\n  reorg at {ev.get('detected')}: fork height {fork}, depth {depth_s}")
+    print("  (one glyph per block: 1 = surviving chain, 2 = orphaned)")
+    line1 = "1 " * lead + "^ " + "1 " * main_n + ("..." if main_full > REORG_GRAPH_CAP else "")
+    line2 = "  " * lead + "| " + "2 " * orph_n + ("..." if orph_full > REORG_GRAPH_CAP else "")
+    tail1 = f"<- surviving chain to head {new_h}"
+    tail2 = f"<- {orph_full} block(s) replaced by the reorg"
+    print(f"  {line1}  {tail1}")
+    print(f"  {line2}  {tail2}")
+
+
+def _print_reorg_depth_chart(events, max_width=REORG_BAR_WIDTH):
+    """Bar chart in the termgraph style, in plain text: one row per event,
+    bar length = reorg depth, one '#' per replaced block. The depth number
+    is printed explicitly next to every bar, so a bar capped at max_width
+    characters cannot misrepresent the magnitude; '...' marks the cap."""
+    print("\n  reorg depths on record (newest first):")
+    for ev in reversed(events):
+        ts = ev.get("detected") or "?"
+        d = ev.get("depth")
+        if d is None:
+            print(f"  {ts}  depth >{REORG_MAX_DEPTH}  (beyond search window)")
+        else:
+            d = int(d)
+            bar = "#" * max(1, min(d, max_width))
+            dots = "..." if d > max_width else ""
+            print(f"  {ts}  depth {d:>4}  {bar}{dots}")
+
+
+def _render_reorg_events(args, state):
+    """Ribbon + event list + graphs, shared by the one-shot printer and the
+    live dashboard so the two views cannot drift apart. The ribbon prints
+    FIRST and on every render -- it is the growing main-chain picture;
+    events are the exceptional overlays on top of it."""
+    if not args.no_graph:
+        _print_reorg_ribbon(state)
+    events = state["events"]
+    if not events:
+        print("\nno reorg events on record yet")
+        return
+    print(f"\nreorg events on record ({len(events)}):")
+    for ev in events[-args.show:]:
+        d = ev.get("depth")
+        ds = str(d) if d is not None else "deep/unknown"
+        print(f"  {ev['detected']}  {ev['old_height']} -> {ev['new_height']}  "
+              f"depth {ds}")
+    if not args.no_graph:
+        for ev in events[-args.show:]:
+            _print_reorg_anatomy(ev)
+        _print_reorg_depth_chart(events[-args.show:])
+
+
+def _draw_reorg_dashboard(args, state, checks, interval, cycle_lines):
+    """Clear the terminal and repaint the whole monitor view. Simplest robust
+    redraw that works everywhere: cls on Windows, clear elsewhere. Every
+    poll repaints, so the ribbon and graphs update the moment new data
+    arrives."""
+    os.system("cls" if os.name == "nt" else "clear")
+    bar = "=" * 72
+    print(bar)
+    print(f"grin_wand reorg monitor -- poll {interval:g}s -- Ctrl+C to stop")
+    print(f"node {args.url} | checks {checks} | "
+          f"time {time.strftime('%H:%M:%S UTC', time.gmtime())}")
+    print(bar)
+    print("latest cycle:")
+    for line in cycle_lines:
+        print(f"  {line}")
+    _render_reorg_events(args, state)
+
+
+def cmd_reorg(args):
+    foreign = _rpc("foreign", args)
+    path = pathlib.Path(args.file)
+    state = _load_reorg_state(path, args.reset)
+
+    ## ----- live monitor mode: run until killed -------------------------
+    if args.watch is not None:
+        interval = float(args.watch)
+        if interval <= 0:
+            raise ValueError("--watch interval must be positive seconds")
+        checks = 0
+        try:
+            while True:
+                try:
+                    cycle_lines = _reorg_cycle(args, foreign, state)
+                except GrinError as exc:
+                    ## Node dropped: keep the monitor alive and show why.
+                    cycle_lines = [f"error: {exc}",
+                                   "waiting for the node to come back..."]
+                _save_reorg_state(path, state)
+                checks += 1
+                _draw_reorg_dashboard(args, state, checks, interval, cycle_lines)
+                time.sleep(interval)
+        except KeyboardInterrupt:
+            ## Leave the state file intact and exit cleanly.
+            print("\nmonitor stopped (state saved in "
+                  f"{path}). Press Enter to close." if sys.stdin.isatty() else
+                  f"\nmonitor stopped (state saved in {path}).")
+            return 0
+
+    ## ----- one-shot mode: one cycle, print, exit (cron-friendly) -------
+    cycle_lines = _reorg_cycle(args, foreign, state)
+    _save_reorg_state(path, state)
+    for line in cycle_lines:
+        print(line)
+    _render_reorg_events(args, state)
+    return 0
+
+
+##############################################################
+## CLI command: info (ASCII art)
+##############################################################
+
+GRIN_ASCII = r"""
+                               ______
+                        __g@@@@@@@@@@@@@@g__
+                    _g@@@@@@@@@@@@@@@@@@@@@@@@g_
+                 ,g@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@g_
+               _@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@_
+             ,@@@@@@" \@@@B""@@@@@@@@@@@@@@@@@@@P  |@@_
+            /@@@@@D    0@W    @@@@@F '@@@W  "@@9   |@@@b
+           g@@@@@@      @      @@@@]   @8     @    [@@@@@
+          g@@@@@@       '      '@@@B   '           @@@@@@@
+         /@@@@@@8    ,          @@@@              ,@@@@@@@g
+         @@@@@@@     @     A@   @@@@@      @      @@@@@@@@@
+        !@@@@@@@    /@@   /@@b  @@@@@a    {@l    @@@@@@@@@@]
+        @@@@@@@@,  /@@@@@@@@@@@W@@@@@@a _@@@@   @@@@@@@@@@@@
+        @@@@@@@@@_@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+        0@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+        !@@@,   "@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@D>      @@@|
+         @@@@     @@@@@@@@@@@@@@@@@@@@@@@@@@@@{         @@@
+         '@@@g     @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@D     @@@F
+          V@@@@     "@@@@@@@@@@@@@@@@@@@@@@@@@@@"     @@@D
+           \@@@@_     "@@@@@@@@@@@@@@@@@@@@@@@"     _@@@P
+            '@@@@g      `%@@@@@@@@@@@@@@@@@>       g@@@F
+              %@@@@g_       '"4B@@@@@B="        _g@@@D
+                0@@@@@g_                     _o@@@@B
+                  <@@@@@@@g___         ___g@@@@@@P
+                     "0@@@@@@@@@@@@@@@@@@@@@@B"
+                         `"4B@@@@@@@@@@@P>"
+"""
+
+GRIN_TAGLINE = """
+Electronic transactions for all.
+        Without censorship or restrictions.
+
+        Designed for the decades to come, not just for tomorrow. To be used by anyone, anywhere.
+"""
+
+GRIN_LINKS = """
+https://grin.mw/
+https://forum.grin.mw
+https://github.com/mimblewimble/grin
+"""
+
+
+def cmd_info(args):
+    """Decorative only: no node, no network, no arguments."""
+    print(GRIN_ASCII)
+    print(GRIN_TAGLINE)
+    print(GRIN_LINKS)
+
+
+##############################################################
+## CLI command: help (grouped overview / per-command manual)
+##############################################################
+
+COMMAND_GROUPS = [
+    ("## GRIN NODE OWNER API  (node control; secret file .api_secret)", [
+        ("status", "node/sync status"),
+        ("peers", "connected and known peers"),
+        ("validate", "verify chain state"),
+        ("compact", "compact chain state"),
+        ("ban", "ban a peer"),
+        ("unban", "unban a peer"),
+    ]),
+    ("## GRIN NODE FOREIGN API  (chain data; secret file .foreign_api_secret)", [
+        ("tip", "chain tip"),
+        ("version", "node + block header version"),
+        ("block", "one block by height or hash"),
+        ("header", "one header by height or hash"),
+        ("blocks", "block/header range"),
+        ("kernel", "locate a kernel by excess"),
+        ("outputs", "outputs created in a height range"),
+        ("pmmr", "PMMR indices for a height range"),
+        ("utxo", "scan unspent outputs"),
+        ("mempool", "pool sizes + unconfirmed txs"),
+        ("push-tx", "broadcast a transaction JSON file"),
+        ("difficulty", "network difficulty (total + recent block trend)"),
+    ]),
+    ("## EXTRA FUNCTIONALITY  (probes, market data, watchers, decoration)", [
+        ("peer", "is one specific peer online? (P2P handshake + owner API)"),
+        ("peerreport", "all peers as markdown table (+geo, +HTML map)"),
+        ("raw", "call any JSON-RPC method directly (--api foreign|owner)"),
+        ("price", "grin price in BTC and USD (CoinGecko, no node needed)"),
+        ("summary", "network stats from world.grin.money (+ sync-lag check)"),
+        ("reorg", "live chain ribbon + reorg monitor (--watch) or one-shot (cron)"),
+        ("info", "ASCII art of the Grin cat + motto + links"),
+        ("help", "this overview, or the manual of one command"),
+    ]),
+]
+
+HELP_TEXTS = {
+    "status": HELP_STATUS, "tip": HELP_TIP, "version": HELP_VERSION,
+    "block": HELP_BLOCK, "header": HELP_HEADER, "blocks": HELP_BLOCKS,
+    "kernel": HELP_KERNEL, "outputs": HELP_OUTPUTS, "pmmr": HELP_PMMR,
+    "utxo": HELP_UTXO, "mempool": HELP_MEMPOOL, "push-tx": HELP_PUSH_TX,
+    "difficulty": HELP_DIFFICULTY, "peers": HELP_PEERS, "peer": HELP_PEER,
+    "peerreport": HELP_PEERREPORT, "validate": HELP_VALIDATE,
+    "compact": HELP_COMPACT, "ban": HELP_BAN, "unban": HELP_UNBAN,
+    "raw": HELP_RAW, "price": HELP_PRICE, "summary": HELP_SUMMARY,
+    "reorg": HELP_REORG, "info": HELP_INFO, "help": HELP_HELP,
+}
+
+
+def grouped_overview_text():
+    """The literal-section overview: each "## ..." heading framed by bars so
+    it jumps out of the terminal. Shared by `help`, `-h/--help` epilog."""
+    bar = "=" * 72
+    lines = [
+        "usage: python grin_wand.py [--url URL] [--node-dir DIR] COMMAND [args]",
+        "",
+        "global options:",
+        "  --url URL          node base URL (default: found via server.toml or",
+        f"                     environment; fallback {URL_FALLBACK})",
+        "  --node-dir DIR     node directory holding the secret files",
+        "                     (default: server.toml's directory, else ~/.grin/<chain>)",
+        "  --network NAME     mainnet/testnet/floonet for the peer probe",
+        "  --timeout SECONDS  P2P probe timeout",
+        "",
+    ]
+    for title, items in COMMAND_GROUPS:
+        lines.append(bar)
+        lines.append(title)
+        lines.append(bar)
+        for name, desc in items:
+            lines.append(f"  {name:<12} {desc}")
+        lines.append("")
+    lines.append("Per-command manuals with example + equivalent curl call:")
+    lines.append("  python grin_wand.py help <command>    (same as <command> --help)")
+    return "\n".join(lines)
+
+
+def cmd_help(args):
+    """`help`           -> the grouped overview with literal "## ..." sections
+    `help <command>` -> that command's full manual page (= `<command> --help`)"""
+    if args.command:
+        if args.command not in HELP_TEXTS:
+            known = ", ".join(sorted(HELP_TEXTS))
+            raise SystemExit(f"unknown command {args.command!r}. Known commands:\n{known}")
+        print(HELP_TEXTS[args.command])
+        return 0
+    print(grouped_overview_text())
+    return 0
+
+
+##############################################################
+## Argument parsing and dispatch
+##############################################################
+
+COMMANDS = {
+    "status": cmd_status,
+    "tip": cmd_tip,
+    "version": cmd_version,
+    "block": cmd_block,
+    "header": cmd_header,
+    "blocks": cmd_blocks,
+    "kernel": cmd_kernel,
+    "outputs": cmd_outputs,
+    "pmmr": cmd_pmmr,
+    "utxo": cmd_utxo,
+    "mempool": cmd_mempool,
+    "push-tx": cmd_push_tx,
+    "difficulty": cmd_difficulty,
+    "peers": cmd_peers,
+    "peer": cmd_peer,
+    "peerreport": cmd_peerreport,
+    "validate": cmd_validate,
+    "compact": cmd_compact,
+    "ban": cmd_ban,
+    "unban": cmd_unban,
+    "raw": cmd_raw,
+    "price": cmd_price,
+    "summary": cmd_summary,
+    "reorg": cmd_reorg,
+    "info": cmd_info,
+    "help": cmd_help,
+}
+
+
+def build_parser():
+    ap = argparse.ArgumentParser(
+        description="grin_wand: a dependency-free magic wand for a Grin node "
+                    "-- chain queries, P2P liveness probes, network reports, "
+                    "market data, a live reorg monitor and an 'info' mascot.",
+        epilog=grouped_overview_text(),
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--url", default=DEFAULT_URL,
+                    help="node base URL (default: %(default)s; from server.toml "
+                         "or env GRIN_NODE_URL when found)")
+    ap.add_argument("--node-dir", default=str(DEFAULT_DIR),
+                    help="node directory holding the secret files (default: "
+                         "%(default)s; server.toml's directory when found, "
+                         "else the OS home dir ~/.grin/<chain>)")
+    ap.add_argument("--network", choices=("mainnet", "testnet", "floonet"),
+                    default="mainnet",
+                    help="network for the peer probe magic/P2P port (default: mainnet)")
+    ap.add_argument("--timeout", type=float, default=10.0,
+                    help="timeout in seconds for the peer P2P probe (default: %(default)s)")
+    ap.add_argument("--genesis", help="peer probe: override genesis hash for the Hand")
+    ap.add_argument("--height", type=int, help="peer probe: override our height")
+    ap.add_argument("--difficulty", type=int, help="peer probe: override our total difficulty")
+    sub = ap.add_subparsers(dest="cmd", required=True, metavar="COMMAND")
+
+    def add(name, help_line, help_text):
+        return sub.add_parser(name, help=help_line, description=help_line,
+                              epilog=help_text,
+                              formatter_class=argparse.RawDescriptionHelpFormatter)
+
+    add("status", "node/sync status (owner API)", HELP_STATUS)
+    add("tip", "chain tip (foreign API)", HELP_TIP)
+    add("version", "node + block header version (foreign API)", HELP_VERSION)
+    p = add("block", "one block by height or hash", HELP_BLOCK)
+    p.add_argument("ref")
+    p.add_argument("--raw", action="store_true", help="dump the full JSON block")
+    p = add("header", "one header by height or hash", HELP_HEADER)
+    p.add_argument("ref")
+    p = add("blocks", "block/header range", HELP_BLOCKS)
+    p.add_argument("start", type=int)
+    p.add_argument("end", type=int)
+    p.add_argument("--max", type=int, default=100)
+    p.add_argument("--proof", action="store_true")
+    p = add("kernel", "locate a kernel by excess (hex)", HELP_KERNEL)
+    p.add_argument("excess")
+    p = add("outputs", "outputs created in a height range", HELP_OUTPUTS)
+    p.add_argument("start", type=int)
+    p.add_argument("end", type=int)
+    p.add_argument("--proof", action="store_true")
+    p.add_argument("--merkle", action="store_true")
+    p = add("pmmr", "PMMR indices for a height range", HELP_PMMR)
+    p.add_argument("start", type=int)
+    p.add_argument("end", type=int, nargs="?", default=None)
+    p = add("utxo", "scan unspent outputs", HELP_UTXO)
+    p.add_argument("--page", type=int, default=1000, help="outputs per request")
+    p.add_argument("--limit", type=int, default=0, help="stop after N outputs (0 = all)")
+    p.add_argument("--proof", action="store_true", help="include rangeproofs")
+    p.add_argument("--sum", action="store_true", help="sum values (slow: full scan)")
+    add("mempool", "pool sizes and unconfirmed transactions", HELP_MEMPOOL)
+    p = add("push-tx", "broadcast a transaction JSON file", HELP_PUSH_TX)
+    p.add_argument("file")
+    p.add_argument("--fluff", action="store_true", help="skip Dandelion relay")
+    p = add("difficulty", "network difficulty (total + recent block trend)",
+            HELP_DIFFICULTY)
+    p.add_argument("--blocks", type=int, default=30,
+                   help="recent headers to show (default: %(default)s)")
+    add("peers", "connected and known peers (owner API)", HELP_PEERS)
+    p = add("peer", "is one specific peer online?", HELP_PEER)
+    p.add_argument("addr", help="host:port, e.g. 70.50.33.130:3414")
+    p.add_argument("--no-probe", action="store_true",
+                   help="only use the node's own view, skip the P2P probe")
+    p = add("peerreport", "all peers: markdown table (+geo, +HTML map)",
+            HELP_PEERREPORT)
+    p.add_argument("--probe", type=int, default=10,
+                   help="how many most-recently-active db peers to live-probe "
+                        "via the P2P handshake (default: %(default)s)")
+    p.add_argument("--limit", type=int, default=200,
+                   help="how many db entries to list at most (default: %(default)s)")
+    p.add_argument("--geo", action="store_true",
+                   help="resolve country/city/coords via ip-api.com "
+                        "(sends peer IPs to a third party)")
+    p.add_argument("--map", metavar="FILE", default=None,
+                   help="also write an HTML Leaflet map of the peers "
+                        "(needs --geo for coordinates)")
+    p = add("validate", "owner API: verify chain state", HELP_VALIDATE)
+    p.add_argument("--assume-valid", dest="assume_valid", action="store_true",
+                   default=False, help="assume rangeproofs/kernels valid (faster)")
+    add("compact", "owner API: compact chain state", HELP_COMPACT)
+    p = add("ban", "owner API: ban a peer", HELP_BAN)
+    p.add_argument("addr")
+    p = add("unban", "owner API: unban a peer", HELP_UNBAN)
+    p.add_argument("addr")
+    p = add("raw", "call any method with JSON params", HELP_RAW)
+    p.add_argument("method")
+    p.add_argument("params", nargs="?", default="[]")
+    p.add_argument("--api", choices=("foreign", "owner"), default="foreign")
+    add("price", "grin price in BTC and USD (CoinGecko)", HELP_PRICE)
+    add("summary", "network stats from world.grin.money (+ sync-lag check)",
+        HELP_SUMMARY)
+    p = add("reorg", "watch the chain tip for reorgs (live --watch or one-shot)",
+            HELP_REORG)
+    p.add_argument("--watch", nargs="?", const=REORG_WATCH_DEFAULT,
+                   type=float, default=None, metavar="SECONDS",
+                   help="run live until Ctrl+C, repainting the dashboard every "
+                        "poll (default interval: %(default)s s); optional value "
+                        "sets the poll interval, e.g. --watch 30")
+    p.add_argument("--file", default=REORG_STATE_DEFAULT,
+                   help="state file for tips/events (default: %(default)s)")
+    p.add_argument("--show", type=int, default=10,
+                   help="how many past reorg events to list/draw (default: %(default)s)")
+    p.add_argument("--reset", action="store_true",
+                   help="forget stored tips/events and start fresh")
+    p.add_argument("--no-graph", action="store_true",
+                   help="skip the chain ribbon, fork diagrams and depth chart")
+    add("info", "print ASCII art of the Grin cat + motto + links", HELP_INFO)
+    p = add("help", "grouped overview, or the manual of one command", HELP_HELP)
+    p.add_argument("command", nargs="?",
+                   help="show this command's full manual page instead")
+    return ap
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    try:
+        ret = COMMANDS[args.cmd](args)
+        return 0 if ret is None else ret
+    except GrinError as exc:
+        msg = str(exc)
+        print(f"error: {msg}", file=sys.stderr)
+        if msg.startswith("cannot reach"):
+            ## The raw WinError 10061 is opaque to most users; translate it.
+            print(file=sys.stderr)
+            print("hint: make sure your Grin node is running. Start it in the",
+                  file=sys.stderr)
+            print("node directory with `grin` (or `grin server run`), and check",
+                  file=sys.stderr)
+            print("that the API address/port match server.toml: "
+                  "[server] api_http_addr.", file=sys.stderr)
+        return 1
+    except (ValueError, OSError, json.JSONDecodeError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
