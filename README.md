@@ -16,7 +16,8 @@ ends with a usage example and the equivalent raw `curl` call.
 
 Chain-data examples use real mainnet values taken
 from [grin-rfc 0007 (node API v2)](https://github.com/mimblewimble/grin-rfcs/blob/master/text/0007-node-api-v2.md).
-
+If you are searching for a Python wrapper to make your own program that uses the grin node API
+I recommend checking out [grinmw.py](https://github.com/grinfans/grinmw.py).
 ```
 # help / decoration (no node needed)
 python grin_wand.py -h
