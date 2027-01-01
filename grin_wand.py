@@ -110,6 +110,7 @@ from __future__ import annotations
 import argparse
 import base64
 import html
+import http.client
 import ipaddress
 import json
 import os
@@ -160,7 +161,7 @@ def read_api_addr(toml_path):
         text = toml_path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return None
-    match = re.search(r'api_http_addr\s*=\s*["\']([^"\']+)["\']', text)
+    match = re.search(r'(?m)^\s*api_http_addr\s*=\s*["\']([^"\']+)["\']', text)
     return match.group(1).strip() if match else None
 
 
@@ -344,6 +345,10 @@ class GrinRPC:
             raise GrinError(f"HTTP {exc.code} {exc.reason} from {self.url}: {body}") from None
         except urllib.error.URLError as exc:
             raise GrinError(f"cannot reach {self.url}: {exc.reason}") from None
+        except (OSError, http.client.HTTPException, ValueError) as exc:
+            ## Dropped connection, read timeout or broken reply: these are not
+            ## wrapped in URLError, and callers only expect GrinError.
+            raise GrinError(f"no valid reply from {self.url} ({method}): {exc}") from None
 
         if "error" in reply:  ## protocol-level error: unknown method, bad params
             raise GrinError(f"JSON-RPC error from {method}: {reply['error']}")
@@ -405,9 +410,15 @@ def block_difficulty(foreign: GrinRPC, height, total_difficulty):
     return td - int(prev_td)
 
 
-def split_host_port(addr: str):
-    """'70.50.33.130:3414' -> ('70.50.33.130', 3414); raises on bad input."""
+def split_host_port(addr: str, default_port=None):
+    """'70.50.33.130:3414' -> ('70.50.33.130', 3414); '[::1]:3414' works too.
+    Without a port, default_port is used if given; raises on bad input."""
+    bare_ipv6 = addr.count(":") > 1 and not addr.startswith("[")
+    if default_port is not None and (":" not in addr or addr.endswith("]")
+                                     or bare_ipv6):
+        return addr.strip("[]"), default_port
     host, _, port = addr.rpartition(":")
+    host = host.strip("[]")
     if not host or not port.isdigit():
         raise ValueError(f"expected host:port, got {addr!r}")
     return host, int(port)
@@ -642,7 +653,7 @@ def p2p_probe(addr, args):
     """Live P2P check of one peer. Returns a dict; never raises for network
     conditions. tcp ACCEPTED = the port answered (peer is online); handshake
     and Pong characterise how responsive the node is."""
-    host, port = split_host_port(addr)
+    host, port = split_host_port(addr, P2P_PORT[args.network])
     magic = P2P_MAGIC[args.network]
     params_base = peer_chain_params(args)
     out = {"addr": addr, "tcp": None, "handshake": None, "pong": None,
@@ -890,7 +901,7 @@ def cmd_peerreport(args):
     for entry in candidates[:args.limit]:
         addr = str(entry.get("addr"))
         flags = entry.get("flags")
-        banned = str(flags).lower() not in ("none", "healthy", "")
+        banned = str(flags).lower() == "banned"
         row = {"address": addr,
                "version": _short_ua(entry.get("user_agent")),
                "height": None,
@@ -939,7 +950,7 @@ def cmd_peerreport(args):
     ## 4) Output: markdown table.
     n_online = sum(1 for r in rows if r["status"] in ("connected", "online"))
     lines = []
-    lines.append(f"# Grin peer report ({time.strftime('%Y-%m-%d %H:%M UTC')})")
+    lines.append(f"# Grin peer report ({time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime())})")
     lines.append("")
     lines.append(f"Our node: `{args.url}` at height {our_height}. "
                  f"{len(rows)} peers listed, {n_online} live.")
@@ -1034,7 +1045,7 @@ def _curl(api, method, params):
         return (f"'{body}' | curl.exe -u \"grin:{secret}\" "
                 f"-H \"Content-Type: application/json\" -X POST "
                 f"--data-binary '@-' {DEFAULT_URL}/v2/{api}")
-    return (f"curl -u 'grin:{secret}' -H 'Content-Type: application/json' "
+    return (f"curl -u \"grin:{secret}\" -H 'Content-Type: application/json' "
             f"-X POST --data '{body}' {DEFAULT_URL}/v2/{api}")
 
 
@@ -1132,7 +1143,8 @@ curl (one line):
 """
 
 HELP_UTXO = f"""\
-walks the whole unspent output set via PMMR paging. --sum totals the values
+walks the whole unspent output set via PMMR paging. --sum adds the
+total supply, calculated from the height: output amounts are hidden in Grin.
 (a full mainnet walk takes a while; that is expected).
 
 example:
@@ -1400,8 +1412,11 @@ example:
 ## their own GrinRPC("owner", ...) implicitly. No --api flag except on `raw`.
 
 
-def _rpc(api, args):
-    return GrinRPC(api, args.url, args.node_dir)
+LONG_CALL_TIMEOUT = 6 * 3600   ## validate/compact can run for a long time
+
+
+def _rpc(api, args, timeout=60.0):
+    return GrinRPC(api, args.url, args.node_dir, timeout)
 
 
 def cmd_status(args):
@@ -1480,9 +1495,16 @@ def cmd_kernel(args):
     tk = loc.get("tx_kernel") or {}
     print(f"height      : {loc.get('height')}")
     print(f"mmr_index   : {loc.get('mmr_index')}")
-    print(f"features    : {tk.get('features')}")
-    print(f"fee         : {tk.get('fee')} nanogrin")
-    print(f"lock_height : {tk.get('lock_height')}")
+    ## features is "Coinbase" or {"Plain": {"fee": ...}},
+    ## {"HeightLocked": {"fee": ..., "lock_height": ...}} and so on.
+    features = tk.get("features")
+    details = {}
+    if isinstance(features, dict) and features:
+        features, details = next(iter(features.items()))
+        details = details if isinstance(details, dict) else {}
+    print(f"features    : {features}")
+    for key, value in details.items():
+        print(f"{key:<12}: {value}" + (" nanogrin" if key == "fee" else ""))
     print(f"excess      : {tk.get('excess')}")
     print(f"excess_sig  : {tk.get('excess_sig')}")
 
@@ -1500,26 +1522,29 @@ def cmd_pmmr(args):
     res = _rpc("foreign", args).call("get_pmmr_indices", [args.start, args.end]) or {}
     print(f"highest_index        : {res.get('highest_index')}")
     print(f"last_retrieved_index : {res.get('last_retrieved_index')}")
-    print(f"outputs              : {len(res.get('outputs') or [])}")
 
 
 def cmd_utxo(args):
     count = 0
-    total = 0
     for o in iter_unspent_outputs(_rpc("foreign", args),
                                   page=args.page, include_proof=args.proof):
         count += 1
-        total += int(o.get("value") or 0)  ## u64 may arrive as a decimal string
         if count <= 5 or args.limit:
-            print(f"{o.get('height')}\t{o.get('mmr_index')}\t{o.get('value')}\t{o.get('commit')}")
+            print(f"{o.get('block_height')}\t{o.get('mmr_index')}\t"
+                  f"{o.get('output_type')}\t{o.get('commit')}")
         if count % 10000 == 0:
             print(f"  ... {count} outputs scanned", file=sys.stderr)
         if args.limit and count >= args.limit:
             break
     print(f"-- outputs: {count}")
     if args.sum:
-        ## Grin amounts are nanogrins: 1 grin = 10^9 nanogrins.
-        print(f"-- value  : {total} nanogrin = {total / 1e9:.9f} GRIN")
+        ## Output amounts are hidden in commitments, so they cannot be added
+        ## up. The supply follows from the height: 60 grin per block,
+        ## genesis included.
+        tip = _rpc("foreign", args).call("get_tip") or {}
+        height = int(tip.get("height") or 0)
+        print(f"-- supply at height {height}: {(height + 1) * 60:,} GRIN "
+              "(60 per block; output amounts are hidden)")
 
 
 def cmd_mempool(args):
@@ -1640,13 +1665,13 @@ def cmd_peers(args):
 
 
 def cmd_validate(args):
-    owner = _rpc("owner", args)
+    owner = _rpc("owner", args, LONG_CALL_TIMEOUT)
     owner.call("validate_chain", [args.assume_valid])
     print(f"validate_chain: ok (assume_valid={args.assume_valid})")
 
 
 def cmd_compact(args):
-    _rpc("owner", args).call("compact_chain")
+    _rpc("owner", args, LONG_CALL_TIMEOUT).call("compact_chain")
     print("compact_chain: ok")
 
 
@@ -1678,6 +1703,8 @@ def cmd_peer(args):
       1. get_connected_peers -> one of OUR current sessions (strongest)
       2. get_peers [addr]    -> what our node's peer db remembers
       3. P2P probe           -> the peer answers on its P2P port right now"""
+    host, port = split_host_port(args.addr, P2P_PORT[args.network])
+    args.addr = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
     owner = _rpc("owner", args)
     r = {"addr": args.addr, "connected": False, "known": None}
 
@@ -1712,6 +1739,11 @@ def cmd_peer(args):
 
     ## Live probe: ONLINE semantics as agreed = the port answered (TCP accepted).
     ## The handshake and Pong lines below characterise responsiveness.
+    if args.no_probe:
+        print("tcp probe       : skipped (--no-probe)")
+        print("verdict         : " + ("ONLINE" if r["connected"]
+                                      else "NOT CONNECTED (not probed)"))
+        return 0 if r["connected"] else 1
     probe = p2p_probe(args.addr, args)
     online = r["connected"] or probe.get("tcp") == "ACCEPTED"
     print(f"tcp probe       : {probe.get('tcp') or 'n/a'}"
@@ -1768,7 +1800,7 @@ def cmd_price(args):
     if not grin:
         raise GrinError(f"no 'grin' entry in CoinGecko answer "
                         f"(coin delisted or id changed?): {data}")
-    print(f"grin price (CoinGecko, {time.strftime('%Y-%m-%d %H:%M UTC')}):")
+    print(f"grin price (CoinGecko, {time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime())}):")
     for cur in ("btc", "usd"):
         price = grin.get(cur)
         if price is None:
@@ -1846,7 +1878,7 @@ def cmd_summary(args):
     utxo = val("current_utxo", int)
 
     print(f"grin network summary (world.grin.money, "
-          f"{time.strftime('%Y-%m-%d %H:%M UTC')}):")
+          f"{time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime())}):")
     if height is not None:
         print(f"  tip height    : {height}")
     if hashrate is not None:
@@ -1992,6 +2024,8 @@ def _reorg_cycle(args, foreign, state):
             for f in range(h0 - 1, floor - 1, -1):
                 if f not in stored_by_height:
                     continue
+                if f > height:
+                    continue     ## above the new tip: not on this chain
                 hdr = foreign.call("get_header", [f, None, None]) or {}
                 if str(hdr.get("hash") or "").lower() == stored_by_height[f]:
                     fork = f
@@ -2422,7 +2456,7 @@ def build_parser():
     p.add_argument("--page", type=int, default=1000, help="outputs per request")
     p.add_argument("--limit", type=int, default=0, help="stop after N outputs (0 = all)")
     p.add_argument("--proof", action="store_true", help="include rangeproofs")
-    p.add_argument("--sum", action="store_true", help="sum values (slow: full scan)")
+    p.add_argument("--sum", action="store_true", help="also show the total supply, calculated from the height")
     add("mempool", "pool sizes and unconfirmed transactions", HELP_MEMPOOL)
     p = add("push-tx", "broadcast a transaction JSON file", HELP_PUSH_TX)
     p.add_argument("file")
