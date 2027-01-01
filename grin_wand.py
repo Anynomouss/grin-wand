@@ -1,11 +1,7 @@
 #!/usr/bin/env python3
 r"""author: Anynomous + Lumo AI, # SPDX-License-Identifier: Apache-2.0`.
-
-grin_wand.py is dependency-free magic wand comand line tool for the 
-Grin node API v2(JSON-RPC 2.0).
-In addition to interfacing regular API calls, the tool provies example curl commands
-as well as functionality that goes beyond the grin node API.
-Extra functionality includes a P2P liveness probe, a network-wide peer report
+grin_wand.py - dependency-free magic wand for the Grin node API v2
+(JSON-RPC 2.0), plus a P2P liveness probe, a network-wide peer report
 (markdown/geo/map), a CoinGecko price lookup, a network summary fetch,
 a difficulty viewer, a live reorg monitor with an animated chain ribbon
 (main chain + orphaned side chains), fork diagrams, a depth chart, and a
@@ -107,9 +103,9 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-##############################################################
+###############################
 ## Configuration and constants
-##############################################################
+###############################
 
 ## Chain selection for directory discovery and the P2P probe.
 GRIN_CHAIN = os.environ.get("GRIN_CHAIN", "main")
@@ -261,9 +257,9 @@ class GrinError(RuntimeError):
     """Transport failure, JSON-RPC error, or an application-level {"Err": ...}."""
 
 
-##############################################################
+###############################
 ## JSON-RPC client (GrinRPC)
-##############################################################
+###############################
 
 class GrinRPC:
     """Tiny JSON-RPC 2.0 client for one Grin node API namespace."""
@@ -315,9 +311,9 @@ class GrinRPC:
         return result
 
 
-##############################################################
+###############################
 ## Practical helpers (chain data)
-##############################################################
+###############################
 
 def iter_unspent_outputs(rpc: GrinRPC, page: int = 1000, include_proof: bool = False):
     """Yield every unspent output, paging through the output PMMR.
@@ -345,6 +341,25 @@ def block_ref_to_params(ref: str):
     return [None, ref, None]
 
 
+def block_difficulty(foreign: GrinRPC, height, total_difficulty):
+    """Per-block difficulty = total_difficulty delta vs the previous block.
+    The node API header carries only the cumulative total_difficulty (there
+    is NO per-block 'difficulty' field), so a block's own difficulty is
+    TD(h) - TD(h-1), the amount it added to the running total; for the
+    genesis block it is TD(0). Returns None when the values are missing."""
+    if height is None or total_difficulty is None:
+        return None
+    height = int(height)
+    td = int(total_difficulty)
+    if height == 0:
+        return td
+    prev = foreign.call("get_header", [height - 1, None, None]) or {}
+    prev_td = prev.get("total_difficulty")
+    if prev_td is None:
+        return None
+    return td - int(prev_td)
+
+
 def split_host_port(addr: str):
     """'70.50.33.130:3414' -> ('70.50.33.130', 3414); raises on bad input."""
     host, _, port = addr.rpartition(":")
@@ -360,9 +375,9 @@ def iso_utc(epoch):
     return time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(int(epoch)))
 
 
-##############################################################
+###############################
 ## Peer liveness: Grin P2P handshake ping
-##############################################################
+###############################
 ## Self-contained: talks the binary P2P protocol to a peer's P2P port. Nothing
 ## here touches the JSON-RPC classes above. ONLINE is decided at TCP-accept
 ## time; the handshake outcome and Pong are reported as characteristics.
@@ -630,9 +645,9 @@ def p2p_probe(addr, args):
     return out
 
 
-##############################################################
+###############################
 ## Peer survey: network-wide report (markdown table, geo, HTML map)
-##############################################################
+###############################
 ## Row classes and where each field comes from -- keep the evidence levels
 ## honest:
 ##   connected  : live session of OUR node; version/height from
@@ -871,9 +886,9 @@ def cmd_peerreport(args):
     return 0
 
 
-##############################################################
+###############################
 ## CLI help texts (example + curl per command)
-##############################################################
+###############################
 ## Rendered as the epilog of each subcommand's --help, and printable with
 ## `python grin_wand.py help <command>`. The curl lines hit the same endpoint
 ## with the same method/params the CLI sends -- each curl is ONE line, so it
@@ -1025,9 +1040,13 @@ curl (one line; tx object abbreviated here -- send the full one):
 HELP_DIFFICULTY = f"""\
 shows the network difficulty: the accumulated total difficulty at the tip,
 plus the per-block difficulty of the last --blocks headers with the trend
-(rising / steady / falling). Grin recalculates difficulty every block, so
-single values wiggle -- the average and the trend are the informative part.
-Each block shown costs one header call, so keep --blocks reasonable.
+(rising / steady / falling). A block's own difficulty is derived from the
+API data as the change in total_difficulty it caused (TD(h) - TD(h-1)) --
+the header has no per-block difficulty field, only total_difficulty,
+edge_bits and secondary_scaling. edge_bits is printed for reference.
+Grin recalculates difficulty every block, so single values wiggle -- the
+average and the trend are the informative part. Each block shown costs one
+header call, so keep --blocks reasonable.
 
 example:
   python grin_wand.py difficulty
@@ -1232,9 +1251,9 @@ example:
 """
 
 
-##############################################################
+###############################
 ## CLI commands (node API)
-##############################################################
+###############################
 ## Namespace policy matches the previous version: owner-API commands construct
 ## their own GrinRPC("owner", ...) implicitly. No --api flag except on `raw`.
 
@@ -1268,16 +1287,24 @@ def cmd_version(args):
 
 
 def cmd_block(args):
-    block = _rpc("foreign", args).call("get_block", block_ref_to_params(args.ref))
+    foreign = _rpc("foreign", args)
+    block = foreign.call("get_block", block_ref_to_params(args.ref))
     if args.raw:
         print(json.dumps(block, indent=2, sort_keys=True))
         return
     header = block.get("header") or {}
+    td = header.get("total_difficulty")
+    try:
+        diff = block_difficulty(foreign, header.get("height"),
+                                int(td) if td is not None else None)
+    except (TypeError, ValueError, GrinError):
+        diff = None
     print(f"height           : {header.get('height')}")
     print(f"hash             : {header.get('hash')}")
     print(f"timestamp        : {header.get('timestamp')}")
     print(f"previous         : {header.get('previous')}")
-    print(f"difficulty       : {header.get('difficulty')}")
+    print(f"difficulty       : {diff if diff is not None else 'n/a'}"
+          "  (per-block: total_difficulty delta vs previous block)")
     print(f"total_difficulty : {header.get('total_difficulty')}")
     print(f"edge_bits        : {header.get('edge_bits')}")
     print(f"inputs/outputs/kernels : "
@@ -1372,32 +1399,62 @@ def cmd_push_tx(args):
 
 def cmd_difficulty(args):
     """Network difficulty: total accumulated difficulty at the tip plus the
-    per-block difficulty of recent headers. Educational note: Grin
-    recalculates difficulty every block (a dampened moving-average design),
-    so single-block values wiggle -- the average and the trend are the
-    signal, not any one number."""
+    per-block difficulty of recent headers. The node API header carries only
+    the cumulative total_difficulty (no per-block difficulty field), so a
+    block's own difficulty is derived as TD(h) - TD(h-1) -- the amount it
+    added to the running total. Educational note: Grin recalculates
+    difficulty every block (a dampened moving-average design), so
+    single-block values wiggle -- the average and the trend are the signal,
+    not any one number."""
     foreign = _rpc("foreign", args)
     tip = foreign.call("get_tip") or {}
     height = int(tip.get("height") or 0)
     total = int(tip.get("total_difficulty") or 0)
     print(f"tip height       : {height}")
     print(f"total difficulty : {total:,}  (accumulated over the whole chain)")
-
     if height <= 0:
         return
+
+    ## Fetch one extra header below the requested window: it is the
+    ## predecessor needed for the oldest block's total_difficulty delta.
     n = max(1, min(args.blocks, height))
-    rows = []
-    for h in range(height, height - n, -1):
+    lowest = max(0, height - n)
+    headers = {}
+    for h in range(height, lowest - 1, -1):
         hdr = foreign.call("get_header", [h, None, None]) or {}
-        try:
-            rows.append((h, int(hdr.get("difficulty") or 0)))
-        except (TypeError, ValueError):
-            rows.append((h, 0))
         if not hdr.get("hash"):
             break
+        headers[h] = hdr
+    if not headers:
+        print("no headers returned for the requested height range")
+        return
+
+    rows = []
+    for h in range(height, lowest, -1):
+        hdr = headers.get(h)
+        if hdr is None:
+            break
+        td = hdr.get("total_difficulty")
+        prev = headers.get(h - 1)
+        diff = None
+        if td is not None:
+            if h == 0:
+                diff = int(td)
+            elif prev is not None and prev.get("total_difficulty") is not None:
+                diff = int(td) - int(prev["total_difficulty"])
+        rows.append((h, diff, hdr.get("edge_bits")))
     if not rows:
         return
-    vals = [v for _, v in rows]
+
+    for h, diff, bits in rows:
+        d_s = f"{diff:>14,}" if diff is not None else f"{'n/a':>14}"
+        print(f"  block {h:<9} difficulty {d_s}  edge_bits {bits}")
+    vals = [diff for _, diff, _ in rows if diff]
+    if not vals:
+        print(f"-- cannot compute per-block difficulty: the node returned no "
+              f"total_difficulty values for blocks {lowest}..{height} "
+              "(still syncing?)")
+        return
     avg = sum(vals) / len(vals)
     half = max(1, len(vals) // 2)
     newer = sum(vals[:half]) / half
@@ -1408,9 +1465,7 @@ def cmd_difficulty(args):
         trend = "falling"
     else:
         trend = "steady"
-    for h, v in rows:
-        print(f"  block {h:<9} difficulty {v:>12,}")
-    print(f"-- last {len(rows)} block(s): avg {avg:,.0f}, "
+    print(f"-- last {len(vals)} block(s): avg {avg:,.0f}, "
           f"min {min(vals):,}, max {max(vals):,} -- trend: {trend}")
 
 
@@ -1457,9 +1512,9 @@ def cmd_raw(args):
                      indent=2, sort_keys=True))
 
 
-##############################################################
+###############################
 ## CLI command: peer check (single peer)
-##############################################################
+###############################
 
 def cmd_peer(args):
     """Is one specific peer online? Three signals, as in the previous version,
@@ -1521,9 +1576,9 @@ def cmd_peer(args):
     return 0 if online else 1
 
 
-##############################################################
+###############################
 ## CLI command: price (CoinGecko)
-##############################################################
+###############################
 
 def _fmt_price(price):
     """Plain decimal form, never scientific notation:
@@ -1572,9 +1627,9 @@ def cmd_price(args):
         print(f"  {cur:<5}: {_fmt_price(price)}{tail}")
 
 
-##############################################################
+###############################
 ## CLI command: summary (world.grin.money)
-##############################################################
+###############################
 
 def _print_summary_tree(obj, indent=0):
     """Generic, schema-agnostic fallback renderer used only when the endpoint
@@ -1664,9 +1719,9 @@ def cmd_summary(args):
     return 0
 
 
-##############################################################
+###############################
 ## CLI command: reorg monitor
-##############################################################
+###############################
 ## No node RPC exposes reorgs, but they are observable from outside: a tip
 ## that stops building on the previously observed head, with the old head
 ## hash missing from the chain, is a reorg. The state file records observed
@@ -1969,9 +2024,9 @@ def cmd_reorg(args):
     return 0
 
 
-##############################################################
+###############################
 ## CLI command: info (ASCII art)
-##############################################################
+###############################
 
 GRIN_ASCII = r"""
                                ______
@@ -2003,9 +2058,8 @@ GRIN_ASCII = r"""
 """
 
 GRIN_TAGLINE = """
-Electronic transactions for all.
+        Electronic transactions for all.
         Without censorship or restrictions.
-
         Designed for the decades to come, not just for tomorrow. To be used by anyone, anywhere.
 """
 
@@ -2023,9 +2077,9 @@ def cmd_info(args):
     print(GRIN_LINKS)
 
 
-##############################################################
+###############################
 ## CLI command: help (grouped overview / per-command manual)
-##############################################################
+###############################
 
 COMMAND_GROUPS = [
     ("## GRIN NODE OWNER API  (node control; secret file .api_secret)", [
@@ -2116,9 +2170,9 @@ def cmd_help(args):
     return 0
 
 
-##############################################################
+###############################
 ## Argument parsing and dispatch
-##############################################################
+###############################
 
 COMMANDS = {
     "status": cmd_status,
