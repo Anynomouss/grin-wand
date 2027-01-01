@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 r"""author: Anynomous + Lumo AI, # SPDX-License-Identifier: Apache-2.0`.
-grin_wand.py - dependency-free magic wand for the Grin node API v2
 (JSON-RPC 2.0), plus a P2P liveness probe, a network-wide peer report
 (markdown/geo/map), a CoinGecko price lookup, a network summary fetch,
 a difficulty viewer, a live reorg monitor with an animated chain ribbon
@@ -55,7 +54,8 @@ Commands, grouped the same way as `python grin_wand.py help` prints them:
     peer <addr:port>             is one specific peer online? (P2P handshake)
     peerreport                   all peers: version/height/online, markdown
                                  table; --geo adds country/coords, --map FILE
-                                 writes a Leaflet HTML map (like world.grin.money)
+                                 writes an interactive HTML map (MapLibre GL
+                                 + OpenFreeMap tiles, no API key)
     raw <method> [json-params]   call any method directly (--api foreign|owner)
     price                        grin price in BTC and USD from CoinGecko
                                  (no node needed)
@@ -251,6 +251,26 @@ EXAMPLE_BLOCK_HASH = "000001e16cb374e38c979c353a0aaffbf5b939da7688f69ad99efda6c1
 EXAMPLE_HEADER_HASH = "00000100c54dcb7a9cbb03aaf55da511aca2c98b801ffd45046b3991e4f697f9"
 EXAMPLE_KERNEL_EXCESS = "09c868a2fed619580f296e91d2819b6b3ae61ab734bf3d9c3eafa6d9700f00361b"
 EXAMPLE_OUTPUT_RANGE = (376150, 376154)
+
+## Basemap for the interactive HTML map written by `peerreport --map`.
+## Why not OpenStreetMap or CARTO raster tiles: OSM's own tile servers
+## require a Referer header and serve an "App access blocked" placeholder to
+## pages opened from disk (file:// -> no Referer); CARTO's raster basemaps now
+## render an "API key required" watermark without a key. OpenFreeMap
+## (openfreemap.org) is a free, MIT-licensed, self-hostable vector tile
+## service that needs no account, no key and no cookies -- just a style URL
+## for MapLibre GL JS, which loads from unpkg CDN like Leaflet did. Each
+## style name below is a ready-made style on the public OpenFreeMap instance.
+MAP_STYLES = {
+    "liberty":  "https://tiles.openfreemap.org/styles/liberty",
+    "bright":   "https://tiles.openfreemap.org/styles/bright",
+    "positron": "https://tiles.openfreemap.org/styles/positron",
+    "dark":     "https://tiles.openfreemap.org/styles/dark",
+    "fiord":    "https://tiles.openfreemap.org/styles/fiord",
+}
+MAP_STYLE_DEFAULT = "liberty"
+MAPLIBRE_JS = "https://unpkg.com/maplibre-gl@5/dist/maplibre-gl.js"
+MAPLIBRE_CSS = "https://unpkg.com/maplibre-gl@5/dist/maplibre-gl.css"
 
 
 class GrinError(RuntimeError):
@@ -698,33 +718,45 @@ MAP_HTML_TEMPLATE = """<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <title>Grin peers</title>
-<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
-<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<link rel="stylesheet" href="{maplibre_css}">
+<script src="{maplibre_js}"></script>
 <style>
- body {{ margin: 0; font-family: sans-serif; }}
+ html, body {{ margin: 0; height: 100%; }}
  #map {{ height: 100vh; }}
  .pop {{ font-size: 12px; line-height: 1.5; }}
+ .dot {{ width: 12px; height: 12px; border-radius: 50%;
+         border: 2px solid #fff; box-shadow: 0 0 2px #000; }}
 </style>
 </head>
 <body>
 <div id="map"></div>
 <script>
 var peers = {peers_json};
-var map = L.map('map').setView([20, 0], 2);
-L.tileLayer('https://{{s}}.tile.openstreetmap.org/{{z}}/{{x}}/{{y}}.png',
-  {{attribution: '&copy; OpenStreetMap contributors'}}).addTo(map);
+var map = new maplibregl.Map({{
+  container: 'map',
+  style: {style_json},
+  center: [0, 20],
+  zoom: 1.5
+}});
+map.addControl(new maplibregl.NavigationControl());
+function esc(s) {{
+  return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {{
+    return {{'&': '&amp;', '<': '&lt;', '>': '&gt;',
+             '"': '&quot;', "'": '&#39;'}}[c];
+  }});
+}}
 peers.forEach(function (p) {{
   if (p.lat === null || p.lon === null) return;
-  var color = p.online ? '#2a9d34' : '#c0392b';
-  var icon = L.divIcon({{className: '', html:
-    '<div style="width:12px;height:12px;border-radius:50%;background:' + color +
-    ';border:2px solid #fff;box-shadow:0 0 2px #000;"></div>',
-    iconSize: [12, 12]}});
-  L.marker([p.lat, p.lon], {{icon: icon}}).addTo(map)
-   .bindPopup('<div class="pop"><b>' + p.addr + '</b><br>' + p.status +
-    (p.ua ? '<br>version: ' + p.ua : '') +
-    (p.height ? '<br>height: ' + p.height : '') +
-    (p.country ? '<br>' + p.country : '') + '</div>');
+  var dot = document.createElement('div');
+  dot.className = 'dot';
+  dot.style.background = p.online ? '#2a9d34' : '#c0392b';
+  var popup = new maplibregl.Popup({{offset: 14}}).setHTML(
+    '<div class="pop"><b>' + esc(p.addr) + '</b><br>' + esc(p.status) +
+    (p.ua ? '<br>version: ' + esc(p.ua) : '') +
+    (p.height ? '<br>height: ' + esc(p.height) : '') +
+    (p.country ? '<br>' + esc(p.country) : '') + '</div>');
+  new maplibregl.Marker({{element: dot}}).setLngLat([p.lon, p.lat])
+    .setPopup(popup).addTo(map);
 }});
 </script>
 </body>
@@ -732,10 +764,23 @@ peers.forEach(function (p) {{
 """
 
 
-def _write_map(rows, path):
-    """Write a self-contained Leaflet map (tiles loaded from the network when
-    the file is opened). Green = live, red = offline. Peers without coords
-    (unknown or --geo not used) are omitted from the map."""
+def resolve_map_style(choice):
+    """--map-style accepts a style NAME from MAP_STYLES or a full http(s) URL
+    of any MapLibre style (e.g. a self-hosted OpenFreeMap instance)."""
+    if choice in MAP_STYLES:
+        return MAP_STYLES[choice]
+    if choice.startswith("http://") or choice.startswith("https://"):
+        return choice
+    raise ValueError(f"unknown --map-style {choice!r}: use one of "
+                     f"{', '.join(sorted(MAP_STYLES))} or a full style URL")
+
+
+def _write_map(rows, path, style_url):
+    """Write a self-contained MapLibre GL map (tiles and style fetched from
+    the network when the file is opened). Green = live, red = offline. Peers
+    without coords (unknown or --geo not used) are omitted from the map.
+    Basemap: OpenFreeMap (openfreemap.org) -- free vector tiles, no API key,
+    no registration, attribution added automatically by MapLibre."""
     peers = []
     for r in rows:
         if not r.get("lat") or not r.get("lon"):
@@ -745,7 +790,10 @@ def _write_map(rows, path):
                       "height": r.get("height") or "",
                       "country": r.get("country") or "",
                       "online": r["status"] in ("connected", "online")})
-    doc = MAP_HTML_TEMPLATE.format(peers_json=json.dumps(peers))
+    doc = MAP_HTML_TEMPLATE.format(peers_json=json.dumps(peers),
+                                   style_json=json.dumps(style_url),
+                                   maplibre_js=MAPLIBRE_JS,
+                                   maplibre_css=MAPLIBRE_CSS)
     pathlib.Path(path).write_text(doc, encoding="utf-8")
 
 
@@ -881,7 +929,8 @@ def cmd_peerreport(args):
     print(report)
 
     if args.map:
-        _write_map(rows, args.map)
+        style_url = resolve_map_style(args.map_style)
+        _write_map(rows, args.map, style_url)
         print(f"map written: {args.map}", file=sys.stderr)
     return 0
 
@@ -1089,13 +1138,20 @@ listed from stored data (user_agent/last_connected are memories of the last
 contact); only the --probe N most recently active db peers get a live P2P
 handshake (raising --probe sends more handshakes and risks peer bans).
 --geo resolves country/city/coords via ip-api.com (peer IPs are sent to that
-third party: opt-in for a reason). --map FILE writes an HTML Leaflet map of
-the results (like world.grin.money; open it in a browser, needs --geo for
-markers). Saves nicely to a file with shell redirection.
+third party: opt-in for a reason). --map FILE writes a self-contained HTML
+map (MapLibre GL + OpenFreeMap tiles; open it in a browser; needs --geo for
+markers). Basemap: OpenFreeMap -- free vector tiles, no API key, no signup,
+no cookies (openfreemap.org); attribution is added automatically.
+--map-style picks a style name ({', '.join(sorted(MAP_STYLES))}) or a full
+MapLibre style URL. Why not the usual suspects: OpenStreetMap's own tile
+servers refuse pages opened from disk (file:// sends no Referer: 'App access
+blocked'), and CARTO's raster basemaps now require an API key ('API key
+required' watermark). Saves nicely to a file with shell redirection.
 
 example:
   python grin_wand.py peerreport --probe 10
   python grin_wand.py peerreport --probe 20 --geo --map peers.html --limit 100
+  python grin_wand.py peerreport --geo --map peers.html --map-style dark
 
 curl (one line each; the underlying owner-API reads):
 {_curl('owner', 'get_connected_peers', [])}
@@ -2058,8 +2114,9 @@ GRIN_ASCII = r"""
 """
 
 GRIN_TAGLINE = """
-        Electronic transactions for all.
+Electronic transactions for all.
         Without censorship or restrictions.
+
         Designed for the decades to come, not just for tomorrow. To be used by anyone, anywhere.
 """
 
@@ -2285,8 +2342,16 @@ def build_parser():
                    help="resolve country/city/coords via ip-api.com "
                         "(sends peer IPs to a third party)")
     p.add_argument("--map", metavar="FILE", default=None,
-                   help="also write an HTML Leaflet map of the peers "
-                        "(needs --geo for coordinates)")
+                   help="also write an interactive HTML map of the peers "
+                        "(MapLibre GL + OpenFreeMap, no API key; "
+                        "needs --geo for coordinates)")
+    p.add_argument("--map-style", default=MAP_STYLE_DEFAULT,
+                   metavar="NAME|URL",
+                   help="basemap style for --map: one of "
+                        f"{', '.join(sorted(MAP_STYLES))} "
+                        "(OpenFreeMap styles, no API key; "
+                        f"default: {MAP_STYLE_DEFAULT}) or a full MapLibre "
+                        "style URL, e.g. a self-hosted OpenFreeMap instance")
     p = add("validate", "owner API: verify chain state", HELP_VALIDATE)
     p.add_argument("--assume-valid", dest="assume_valid", action="store_true",
                    default=False, help="assume rangeproofs/kernels valid (faster)")
