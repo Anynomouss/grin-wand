@@ -1,5 +1,9 @@
-# **_grin_wand_** 🪄
+<img width="1456" height="729" alt="grin-wand-banner" src="https://github.com/user-attachments/assets/1839c9df-0aa2-4e9c-a1bc-a5f8dc863d1d" />
 
+
+---
+
+# **_grin_wand_** 🪄
 A dependency-free magic wand for the [Grin](https://grin.mw/) node.
 Grin wand allows you to: make chain queries, peer liveness probes, 
 network reports, market data, a reorg watcher, and more. 
