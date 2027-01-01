@@ -1,15 +1,15 @@
-# grin_wand
+# **_grin_wand_** 🪄
 
 A dependency-free magic wand for the [Grin](https://grin.mw/) node: chain
 queries, peer liveness probes, network reports, market data, a reorg watcher,
 and more. One Python file, **standard library only** — no `pip install`,
 just Python 3.8+ and a copy of the script.
 
-The goal is twofold: **convenience** for daily node interaction, and
+The goal is three fold: **power**, **convenience** for daily node interaction, and
 **education**, every command's `--help` (or `python grin_wand.py help <command>`)
-ends with a usage example and the equivalent raw `curl` call on a **single
-line**, so it can be pasted directly into Windows shells (backslash line
-continuations break there). Chain-data examples use real mainnet values taken
+ends with a usage example and the equivalent raw `curl` call. 
+
+Chain-data examples use real mainnet values taken
 from [grin-rfc 0007 (node API v2)](https://github.com/mimblewimble/grin-rfcs/blob/master/text/0007-node-api-v2.md).
 
 ```
