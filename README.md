@@ -154,7 +154,7 @@ Chain data — needs `.foreign_api_secret`.
 | `kernel <excess-hex>` | locate a kernel |
 | `outputs <a> <b>` | outputs created in a height range |
 | `pmmr <start> [end]` | PMMR indices for a height range |
-| `utxo [--sum] [--limit N]` | walk unspent outputs (full supply audit) |
+| `utxo [--sum] [--limit N]` | walk unspent outputs (`--sum` adds the total supply, calculated from the height) |
 | `mempool` | pool sizes + unconfirmed transactions |
 | `push-tx <tx.json> [--fluff]` | broadcast a transaction |
 | `difficulty [--blocks N]` | tip total difficulty + recent per-block trend |
